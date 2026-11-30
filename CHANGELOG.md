@@ -2,6 +2,13 @@
 
 Notable changes, newest first. This project follows [semantic versioning](https://semver.org/).
 
+## Unreleased
+
+- Helm can deploy one half of pulse: `prober.enabled: false` for a viewer fed by remote
+  probers, or `viewer.enabled: false` with `prober.viewerUrl` for a prober that pushes to a
+  viewer elsewhere. Both default to `true`, so existing releases render unchanged.
+- Sample values in `deploy/helm/examples/`: HTTP + TCP probes, viewer-only and prober-only.
+
 ## 0.1.2 — 2026-11-27
 
 - Idle probers send authenticated heartbeats so slow probe schedules keep accurate prober health without adding history samples.

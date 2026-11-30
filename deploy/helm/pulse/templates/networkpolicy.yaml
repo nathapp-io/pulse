@@ -1,4 +1,4 @@
-{{- if .Values.networkPolicy.enabled }}
+{{- if and .Values.networkPolicy.enabled .Values.prober.enabled }}
 # The prober dials out and accepts nothing: no inbound rule exists for it, so a
 # compromised prober cannot be a listener. Its egress is unrestricted because
 # targets are arbitrary and can live anywhere the cluster can reach.
@@ -19,6 +19,8 @@ spec:
   ingress: []
   egress:
     - {}
+{{- end }}
+{{- if and .Values.networkPolicy.enabled .Values.viewer.enabled }}
 ---
 # The viewer accepts pushes only from this release's probers, plus the ingress
 # controller when an Ingress is enabled. Everything else stays shut.
@@ -37,6 +39,7 @@ spec:
     - Ingress
     - Egress
   ingress:
+    {{- if .Values.prober.enabled }}
     - from:
         - podSelector:
             matchLabels:
@@ -45,6 +48,7 @@ spec:
       ports:
         - protocol: TCP
           port: {{ .Values.viewer.port }}
+    {{- end }}
     {{- if .Values.ingress.enabled }}
     - from:
         - namespaceSelector:

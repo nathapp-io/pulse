@@ -1,0 +1,3 @@
+{{- /* Renders nothing: fails the release early on an unsafe combination. */ -}}
+{{- include "pulse.validate" . -}}
+{{- include "pulse.validateSecrets" . -}}
