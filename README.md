@@ -117,6 +117,14 @@ helm upgrade --install pulse deploy/helm/pulse -n monitoring --create-namespace 
   --set viewer.auth.password='...' -f my-values.yaml
 ```
 
+Sample values files in [`deploy/helm/examples/`](deploy/helm/examples/):
+
+| File | Deploys |
+|---|---|
+| `values-http-tcp.yaml` | viewer + prober, with HTTP(S) and TCP probes |
+| `values-viewer-only.yaml` | viewer only (`prober.enabled: false`), fed by remote probers through the ingress |
+| `values-prober-only.yaml` | prober only (`viewer.enabled: false`), pushing to `prober.viewerUrl` |
+
 CI publishes public multi-arch (`amd64`, `arm64`) images to
 `ghcr.io/nathapp-io/pulse/{viewer,prober}`, so there is nothing to build and no pull
 secret to create:

@@ -11,6 +11,9 @@
 imagePullSecrets: []
 
 viewer:
+  # false for a prober-only release that pushes to a viewer elsewhere
+  # (set prober.viewerUrl and an ingest token the remote viewer accepts).
+  enabled: true
   image:
     # Must match what CI publishes: ghcr.io/<owner>/<repo>/<role>.
     repository: ghcr.io/nathapp-io/pulse/viewer
@@ -51,9 +54,12 @@ viewer:
     # Externally managed Secret with key PULSE_INGEST_TOKEN. In shared mode
     # both pods use it; otherwise only the prober reads it. Required for a
     # deployed chart prober in bound/file modes (match the prober.name entry).
+    # In a prober-only release (viewer.enabled=false) this or `token` must
+    # hold the token the remote viewer accepts for prober.name.
     existingSecret: ""
     # Shared mode: any prober name may use the token. Without an external
-    # Secret the chart uses this value, or generates one when empty.
+    # Secret the chart uses this value, or generates one when empty (never in
+    # a prober-only release: the remote viewer would not know it).
     token: ""
     # Tokens bound to prober names, e.g.
     #   tokens: "prober-core=tok1,prober-edge=tok2"
@@ -86,6 +92,8 @@ viewer:
   affinity: {}
 
 prober:
+  # false for a viewer-only release fed by probers deployed elsewhere.
+  enabled: true
   image:
     repository: ghcr.io/nathapp-io/pulse/prober
     tag: latest
@@ -101,6 +109,10 @@ prober:
   queueSize: 10000
   # Destination env var; the source Secret key is always PULSE_INGEST_TOKEN.
   tokenEnv: PULSE_INGEST_TOKEN
+  # Full ingest URL of a viewer outside this release, e.g.
+  #   https://pulse.example.com/api/v1/ingest
+  # Required when viewer.enabled=false; empty means this release's viewer Service.
+  viewerUrl: ""
 
   # Probes, as they appear under `probes:` in the prober config. The viewer URL,
   # name, labels and metrics port are filled in from the values above.

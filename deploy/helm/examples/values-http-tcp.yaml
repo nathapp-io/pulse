@@ -1,0 +1,89 @@
+# Sample values: one viewer behind an ingress, one in-cluster prober checking
+# HTTP(S) endpoints and TCP ports.
+#
+#   helm upgrade --install pulse deploy/helm/pulse -n monitoring --create-namespace \
+#     -f deploy/helm/examples/values-http-tcp.yaml \
+#     --set viewer.auth.password='...'
+#
+# Keep secrets (password, tokens) out of this file: pass them with --set or point
+# viewer.auth.existingSecret / viewer.ingest.existingSecret at Secrets you manage.
+#
+# The chart generates `prober:` and `viewer:` in the prober config itself; only
+# the probes below are yours. The chart does not render a `defaults:` block, so
+# per-probe interval/timeout/confirm_* override the built-in defaults directly.
+
+viewer:
+  image:
+    tag: "0.1.2"          # pin a release in production instead of `latest`
+  auth:
+    user: admin
+  persistence:
+    enabled: true
+    size: 5Gi
+
+prober:
+  image:
+    tag: "0.1.2"
+  name: prober-cluster     # also becomes the default expected prober
+  labels:
+    region: dc-1
+  probes:
+    # ------------------------------------------------------------ HTTPS + assertions
+    - name: api
+      group: web
+      type: http
+      url: https://api.example.com/health
+      interval: 30s
+      timeout: 5s
+      expect:
+        status: [200]
+        json_path:
+          path: "$.status"
+          equals: "ok"
+        tls_expiry_min: 336h   # flag certs expiring within 14 days
+
+    # ------------------------------------------------------------ in-cluster HTTP
+    - name: dashboard
+      group: web
+      type: http
+      url: http://dashboard.default.svc.cluster.local:8080/
+      expect:
+        status: [200, 204]
+        body_regex: "(?i)healthy"
+
+    # ------------------------------------------------------------ HTTP, custom method
+    - name: website-head
+      group: web
+      type: http
+      method: HEAD
+      url: https://www.example.com/
+      follow_redirects: false
+      expect:
+        status: [200, 301, 302]
+
+    # ------------------------------------------------------------ TCP by IP
+    - name: postgres-primary
+      group: data
+      type: tcp
+      address: 192.0.2.10:5432
+      interval: 60s
+      timeout: 3s
+
+    # ------------------------------------------------------------ TCP by service DNS
+    - name: redis-shared
+      group: data
+      type: tcp
+      address: redis.data.svc.cluster.local:6379
+      confirm_down: 3          # tolerate two blips before DOWN
+
+ingress:
+  enabled: true
+  className: nginx
+  hosts:
+    - host: pulse.example.com
+      paths:
+        - path: /
+          pathType: Prefix
+  tls:
+    - secretName: pulse-tls
+      hosts: [pulse.example.com]

@@ -1,4 +1,5 @@
 pulse is installed.
+{{- if .Values.viewer.enabled }}
 
 Viewer (the only exposed component):
 {{- if .Values.ingress.enabled }}
@@ -14,17 +15,38 @@ Sign in with HTTP Basic auth:
   user:     {{ .Values.viewer.auth.user }}
   password: use the credential configured in Secret {{ include "pulse.viewerSecretName" . }}.
 
+History: store={{ .Values.viewer.store }}{{ if eq .Values.viewer.store "sqlite" }}, volume
+{{ include "pulse.fullname" . }}-viewer ({{ .Values.viewer.persistence.size }}{{ if .Values.viewer.persistence.keepOnDelete }}, kept on uninstall){{ end }}{{ else }}, in memory: LOST on restart{{ end }}.
+{{- if not .Values.prober.enabled }}
+
+Viewer-only release: no prober is deployed here.
+{{- if .Values.ingress.enabled }}
+Remote probers push to:
+{{- range .Values.ingress.hosts }}
+  https://{{ .host }}/api/v1/ingest
+{{- end }}
+{{- else }}
+NOTE: ingress is disabled and the NetworkPolicy only admits the ingress controller,
+so remote probers have no way in. Enable ingress or adjust networkPolicy.
+{{- end }}
+{{- end }}
+{{- end }}
+{{- if .Values.prober.enabled }}
+
 Prober: {{ .Values.prober.name }} ({{ .Values.prober.replicaCount }} replica(s)), probing
-{{ len .Values.prober.probes }} target(s) every push_interval={{ .Values.prober.pushInterval }}.
+{{ len .Values.prober.probes }} target(s), pushing to {{ include "pulse.ingestUrl" . }}
+every push_interval={{ .Values.prober.pushInterval }}.
 It has no Service and no inbound rule: it only dials out.
+{{- if not .Values.viewer.enabled }}
+Prober-only release: the remote viewer must accept this token for prober name
+"{{ .Values.prober.name }}" and list it in its expected probers.
+{{- end }}
 
 {{- if eq (len .Values.prober.probes) 0 }}
 NOTE: prober.probes is empty, so the prober is running with no targets. Add yours
 under prober.probes in your values file.
 {{- end }}
-
-History: store={{ .Values.viewer.store }}{{ if eq .Values.viewer.store "sqlite" }}, volume
-{{ include "pulse.fullname" . }}-viewer ({{ .Values.viewer.persistence.size }}{{ if .Values.viewer.persistence.keepOnDelete }}, kept on uninstall){{ end }}{{ else }}, in memory: LOST on restart{{ end }}.
+{{- end }}
 
 For credential rotation and upgrade instructions, see docs/runbook.md sections 5–6.
 
