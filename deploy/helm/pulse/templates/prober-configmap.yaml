@@ -1,4 +1,4 @@
-{{- if not .Values.prober.existingConfigMap }}
+{{- if and .Values.prober.enabled (not .Values.prober.existingConfigMap) }}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -19,7 +19,7 @@ data:
         {{- toYaml . | nindent 8 }}
       {{- end }}
     viewer:
-      url: http://{{ include "pulse.viewerServiceName" . }}:{{ .Values.viewer.port }}/api/v1/ingest
+      url: {{ include "pulse.ingestUrl" . }}
       push_interval: {{ .Values.prober.pushInterval }}
       push_timeout: {{ .Values.prober.pushTimeout }}
       queue_size: {{ .Values.prober.queueSize }}
