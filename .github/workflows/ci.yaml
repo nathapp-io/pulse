@@ -107,6 +107,26 @@ jobs:
           PY
           go run ./cmd/prober --config /tmp/prober-config.yaml --check
 
+      - name: split deployments (viewer-only, prober-only)
+        run: python3 deploy/helm/tests/topology.py
+
+      - name: sample values render and load in the prober
+        run: |
+          for f in deploy/helm/examples/values-*.yaml; do
+            echo "== $f"
+            helm lint deploy/helm/pulse -f "$f"
+            helm template pulse deploy/helm/pulse -f "$f" > /tmp/sample.yaml
+            python3 - <<'PY'
+          import yaml
+          docs = [d for d in yaml.safe_load_all(open("/tmp/sample.yaml")) if d]
+          cm = [d for d in docs if d["kind"] == "ConfigMap"]
+          open("/tmp/sample-config.yaml", "w").write(cm[0]["data"]["config.yaml"] if cm else "")
+          PY
+            if [ -s /tmp/sample-config.yaml ]; then
+              go run ./cmd/prober --config /tmp/sample-config.yaml --check
+            fi
+          done
+
   images:
     needs: test
     runs-on: ubuntu-latest

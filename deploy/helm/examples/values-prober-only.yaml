@@ -1,0 +1,42 @@
+# Sample values: prober only. Probes targets from inside this cluster and pushes
+# to a viewer deployed elsewhere (e.g. with values-viewer-only.yaml).
+#
+#   kubectl -n monitoring create secret generic pulse-edge-ingest \
+#     --from-literal=PULSE_INGEST_TOKEN="$TOK_EDGE"
+#
+#   helm upgrade --install pulse-edge deploy/helm/pulse -n monitoring --create-namespace \
+#     -f deploy/helm/examples/values-prober-only.yaml
+#
+# The remote viewer must accept this token for the name "prober-edge" (a
+# `prober-edge=<token>` line in its tokens Secret) and list it in expectedProbers.
+
+viewer:
+  enabled: false
+  ingest:
+    # Secret with key PULSE_INGEST_TOKEN. Alternatively set ingest.token and the
+    # chart creates the Secret; a random token is never generated here because
+    # the remote viewer would not know it.
+    existingSecret: pulse-edge-ingest
+
+prober:
+  image:
+    tag: "0.1.2"
+  name: prober-edge        # must match the remote viewer's token binding
+  labels:
+    region: edge-1
+  # Full ingest URL of the remote viewer.
+  viewerUrl: https://pulse.example.com/api/v1/ingest
+  probes:
+    - name: edge-api
+      group: web
+      type: http
+      url: http://api.default.svc.cluster.local:8080/healthz
+      expect:
+        status: [200]
+
+    - name: edge-postgres
+      group: data
+      type: tcp
+      address: postgres.data.svc.cluster.local:5432
+      interval: 60s
+      timeout: 3s

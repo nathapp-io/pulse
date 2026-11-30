@@ -1,4 +1,4 @@
-{{- if .Values.viewer.persistence.enabled }}
+{{- if and .Values.viewer.enabled .Values.viewer.persistence.enabled }}
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:

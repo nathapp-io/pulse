@@ -1,0 +1,45 @@
+# Sample values: viewer only. No prober runs in this release; probers in other
+# clusters or hosts push to it through the ingress.
+#
+#   kubectl -n monitoring create secret generic pulse-ingest-tokens \
+#     --from-literal=ingest-tokens="$(printf 'prober-edge=%s\nprober-dc1=%s\n' "$TOK_EDGE" "$TOK_DC1")"
+#
+#   helm upgrade --install pulse deploy/helm/pulse -n monitoring --create-namespace \
+#     -f deploy/helm/examples/values-viewer-only.yaml \
+#     --set viewer.auth.password='...'
+#
+# Each remote prober then pushes to https://pulse.example.com/api/v1/ingest with
+# its own token (see values-prober-only.yaml).
+
+viewer:
+  image:
+    tag: "0.1.2"
+  auth:
+    user: admin
+  # Remote probers that must check in; a silent one shows as MISSING.
+  # Nothing is expected by default when the chart prober is disabled.
+  expectedProbers:
+    - prober-edge
+    - prober-dc1
+  ingest:
+    # Per-prober tokens, reloaded from the Secret without a restart, so one
+    # prober can be revoked by editing the Secret.
+    existingTokensSecret: pulse-ingest-tokens
+    tokensSecretKey: ingest-tokens
+
+prober:
+  enabled: false
+
+ingress:
+  # Remote probers reach the viewer only through the ingress controller; the
+  # NetworkPolicy admits nothing else.
+  enabled: true
+  className: nginx
+  hosts:
+    - host: pulse.example.com
+      paths:
+        - path: /
+          pathType: Prefix
+  tls:
+    - secretName: pulse-tls
+      hosts: [pulse.example.com]
