@@ -245,6 +245,40 @@ survives a reinstall. Delete it explicitly when you mean it.
 - Probers are cheap and disposable: run one per network that needs a vantage point.
   Each needs its own token and name.
 
+## Viewer alerts
+
+Run one viewer with a persistent SQLite file. Create a bot with Telegram's BotFather, add it to each destination chat, and give the viewer the bot token through an environment variable. Copy [alerts.example.yaml](../deploy/alerts.example.yaml) and replace the two example chat IDs. Only the variable name belongs in the YAML. Point `PULSE_ALERT_CONFIG` at the file and restart the viewer when changing settings.
+
+For a local source build, place this override in `compose.override.yaml` beside the root Compose file and save your edited channel file there as `alerts.yaml`. The viewer reuses its existing data volume.
+
+```yaml
+services:
+  viewer:
+    environment:
+      PULSE_ALERT_CONFIG: /etc/pulse-alerts/alerts.yaml
+      PULSE_TELEGRAM_TOKEN: ${PULSE_TELEGRAM_TOKEN:?supply the bot token}
+    volumes:
+      - ./alerts.yaml:/etc/pulse-alerts/alerts.yaml:ro
+```
+
+For Helm, provide a ConfigMap containing the `alerts.yaml` key and an existing Secret for the token. Set these chart values and roll the viewer when changing the referenced configuration or credentials.
+
+```yaml
+viewer:
+  alerting:
+    existingConfigMap: pulse-alerts
+    tokenSecrets:
+      PULSE_TELEGRAM_TOKEN: {name: pulse-alert-bot, key: token}
+```
+
+The chart enables outbound TCP/443 on the viewer when alerting is configured. Standard Kubernetes NetworkPolicy applies this port rule across destinations. Upgrade the viewer first and then the probers. The first successful push negotiates maintenance-window support. Earlier probers still report history and can trigger prober-offline alerts. Target notifications need a declared schedule (which can be empty) from the upgraded prober.
+
+Each confirmed outage opens one incident per prober and target. Operators receive one prober-offline incident when a reporting prober goes silent. Target notifications pause until fresh evidence arrives. Outages and reminders wait through maintenance. A confirmed recovery can send immediately to any destination that acknowledged the outage. A brand-new outage starts its own timer.
+
+Set `alerting.silence_period` once or override `silence_period` on a channel. The fallback is `30m`. In the example, ops waits two hours after each acknowledged outage or reminder, while on-call waits 15 minutes. Retries use a separate timer starting around 10 seconds, with jitter and a five-minute local cap. Telegram rate limits can extend the delay for all chats sharing the bot.
+
+The worker persists each destination's progress. It stops retrying an event after 24 hours or a permanent rejection. Check the viewer logs for the channel, incident and sanitized failure reason. Scrape `/metrics` using the viewer's read credentials and inspect `pulse_alert_delivery_attempts_total` by channel and outcome. Check bot membership, the bot token and chat ID for permanent rejections. A lost acknowledgment can mean a duplicate message on retry or an outage without a recovery. The incident ID identifies related messages. Monitor the viewer itself externally to detect when it cannot send.
+
 ## 11. What to alert on
 
 | Signal | Why |

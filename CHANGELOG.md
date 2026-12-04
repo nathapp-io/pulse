@@ -4,6 +4,8 @@ Notable changes, newest first. This project follows [semantic versioning](https:
 
 ## Unreleased
 
+- Optional SQLite-backed viewer alerts deliver outages, reminders and recoveries to multiple Telegram chats, with configurable silence periods, per-channel retries and maintenance-aware delivery.
+
 - Helm can deploy one half of pulse: `prober.enabled: false` for a viewer fed by remote
   probers, or `viewer.enabled: false` with `prober.viewerUrl` for a prober that pushes to a
   viewer elsewhere. Both default to `true`, so existing releases render unchanged.
