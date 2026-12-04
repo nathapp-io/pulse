@@ -18,6 +18,7 @@ import (
 	"syscall"
 	"time"
 
+	"pulse/internal/alerting"
 	"pulse/internal/build"
 	"pulse/internal/httpapi"
 	"pulse/internal/ingestauth"
@@ -36,6 +37,13 @@ func main() {
 		logger.Error("invalid storage configuration", "error", err)
 		os.Exit(1)
 	}
+	alerts, err := alerting.LoadConfig(os.Getenv("PULSE_ALERT_CONFIG"), os.LookupEnv)
+	if err != nil {
+		logger.Error("invalid alert configuration", "error", err)
+		os.Exit(1)
+	}
+	stale := durationOr("PULSE_STALE_AFTER", 30*time.Second)
+	storeCfg.AlertPolicy = alerts.Policy(stale)
 	st, err := store.Open(storeCfg)
 	if err != nil {
 		logger.Error("cannot open store", "error", err)
@@ -44,7 +52,7 @@ func main() {
 	defer func() { _ = st.Close() }()
 
 	v := viewer.New(st, viewer.Config{
-		StaleAfter:      durationOr("PULSE_STALE_AFTER", 30*time.Second),
+		StaleAfter:      stale,
 		ExpectedProbers: csvOr("PULSE_EXPECTED_PROBERS", nil),
 	})
 
@@ -68,6 +76,8 @@ func main() {
 		logger.Warn("PULSE_AUTH_USER is unset: the read API is unauthenticated; terminate TLS and restrict access in front of it")
 	}
 
+	worker, metrics := newAlertWorker(st, alerts, nil, logger)
+	apiCfg.Metrics = metrics
 	srv := &http.Server{
 		Addr:              *listen,
 		Handler:           httpapi.New(v, apiCfg, logger),
@@ -79,6 +89,17 @@ func main() {
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+	var workerDone chan struct{}
+	if worker != nil {
+		workerDone = make(chan struct{})
+		go func() {
+			defer close(workerDone)
+			if err := worker.Run(ctx); err != nil {
+				logger.Error("alert worker stopped", "error", err)
+				stop()
+			}
+		}()
+	}
 
 	go func() {
 		logger.Info("viewer started",
@@ -99,6 +120,9 @@ func main() {
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	_ = srv.Shutdown(shutdownCtx)
+	if workerDone != nil {
+		<-workerDone
+	}
 }
 
 // storeConfig resolves the backend from the environment.
