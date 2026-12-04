@@ -55,3 +55,25 @@ func TestAlertIncidentReplayAndRollback(t *testing.T) {
 		t.Fatal(n, err)
 	}
 }
+
+func TestRecoveryAndNewOutageInOneBatch(t *testing.T) {
+	for _, reverse := range []bool{false, true} {
+		s, _, start := alertFixture(t)
+		ingestAlert(t, s, evidence(start, "DOWN"), start)
+		old := claim(t, s, start)
+		finish(t, s, old, alerting.Outcome{Class: alerting.Accepted}, start)
+		end := start.Add(2 * time.Minute)
+		b := evidence(end, "DOWN")
+		up := evidence(start.Add(time.Minute), "UP").Results[0]
+		b.Results = append(b.Results, up)
+		if reverse {
+			b.Results[0], b.Results[1] = b.Results[1], b.Results[0]
+		}
+		ingestAlert(t, s, b, end)
+		ingestAlert(t, s, b, end)
+		next := claim(t, s, end)
+		if next == nil || next.Message.IncidentID == old.Message.IncidentID || next.Message.Kind != "outage" || next.Channel != old.Channel {
+			t.Fatalf("same-batch recovery did not restart outage delivery: %+v", next)
+		}
+	}
+}
