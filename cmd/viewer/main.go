@@ -10,6 +10,7 @@ import (
 	"flag"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -44,18 +45,6 @@ func main() {
 	}
 	stale := durationOr("PULSE_STALE_AFTER", 30*time.Second)
 	storeCfg.AlertPolicy = alerts.Policy(stale)
-	st, err := store.Open(storeCfg)
-	if err != nil {
-		logger.Error("cannot open store", "error", err)
-		os.Exit(1)
-	}
-	defer func() { _ = st.Close() }()
-
-	v := viewer.New(st, viewer.Config{
-		StaleAfter:      stale,
-		ExpectedProbers: csvOr("PULSE_EXPECTED_PROBERS", nil),
-	})
-
 	ingest, err := ingestAuth(logger)
 	if err != nil {
 		logger.Error("cannot configure ingest authentication", "error", err)
@@ -75,6 +64,25 @@ func main() {
 	if apiCfg.AuthUser == "" {
 		logger.Warn("PULSE_AUTH_USER is unset: the read API is unauthenticated; terminate TLS and restrict access in front of it")
 	}
+
+	// Opening SQLite reconciles durable alert routes. Check that this viewer
+	// can serve before it modifies or dispatches another instance's alerts.
+	listener, err := net.Listen("tcp", *listen)
+	if err != nil {
+		logger.Error("cannot listen", "error", err)
+		os.Exit(1)
+	}
+	defer listener.Close()
+	st, err := store.Open(storeCfg)
+	if err != nil {
+		logger.Error("cannot open store", "error", err)
+		os.Exit(1)
+	}
+	defer func() { _ = st.Close() }()
+	v := viewer.New(st, viewer.Config{
+		StaleAfter:      stale,
+		ExpectedProbers: csvOr("PULSE_EXPECTED_PROBERS", nil),
+	})
 
 	worker, metrics := newAlertWorker(st, alerts, nil, logger)
 	apiCfg.Metrics = metrics
@@ -109,7 +117,7 @@ func main() {
 			"db", storeCfg.Path,
 			"stale_after", v.StaleAfter(),
 		)
-		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		if err := srv.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			logger.Error("server failed", "error", err)
 			stop()
 		}

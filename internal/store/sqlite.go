@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 
@@ -235,7 +236,12 @@ func (s *sqliteStore) Ingest(ctx context.Context, b model.Batch, receivedAt time
 	}
 
 	stored := 0
-	for _, r := range b.Results {
+	results := b.Results
+	if s.cfg.AlertPolicy != nil && len(results) > 1 {
+		results = slices.Clone(results)
+		slices.SortFunc(results, func(a, b model.Result) int { return a.At.Compare(b.At) })
+	}
+	for i, r := range results {
 		phase, err := json.Marshal(r.PhaseMS)
 		if err != nil {
 			return 0, fmt.Errorf("encode phases for %s: %w", r.Target, err)
@@ -286,6 +292,13 @@ func (s *sqliteStore) Ingest(ctx context.Context, b model.Batch, receivedAt time
 
 		if err := recordSQLite(ctx, tx, b.Prober.Name, r); err != nil {
 			return 0, fmt.Errorf("update state for %q: %w", r.Target, err)
+		}
+		// The final reconciliation sees only the latest state. Preserve an
+		// intervening confirmed recovery before a newer DOWN replaces it.
+		if s.cfg.AlertPolicy != nil && i+1 < len(results) && r.State == "UP" && !r.Maintenance {
+			if err := s.closeOnBatchRecovery(ctx, tx, b.Prober.Name, r, receivedAt); err != nil {
+				return 0, err
+			}
 		}
 	}
 

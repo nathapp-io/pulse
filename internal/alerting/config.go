@@ -6,11 +6,13 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
-	"gopkg.in/yaml.v3"
 	"io"
 	"os"
+	"strconv"
 	"strings"
 	"time"
+
+	"gopkg.in/yaml.v3"
 )
 
 type Channel struct {
@@ -28,7 +30,16 @@ type Route struct {
 
 func digest(value string) string { h := sha256.Sum256([]byte(value)); return hex.EncodeToString(h[:]) }
 func (c Channel) Route() Route {
-	bot := digest(c.token)
+	// Telegram credentials have the form <bot ID>:<secret>. Only the
+	// secret changes on rotation. Keep the queue and shared throttle bound
+	// to the bot, even when its secret or environment variable changes.
+	identity := c.token
+	if id, secret, ok := strings.Cut(c.token, ":"); ok && secret != "" {
+		if n, err := strconv.ParseUint(id, 10, 64); err == nil && n > 0 {
+			identity = "telegram-bot:" + strconv.FormatUint(n, 10)
+		}
+	}
+	bot := digest(identity)
 	return Route{c.Name, digest(c.Provider + "\x00" + bot + "\x00" + c.ChatID), bot, c.SilencePeriod}
 }
 

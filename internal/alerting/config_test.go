@@ -8,6 +8,23 @@ import (
 	"time"
 )
 
+func TestTelegramRouteIdentityAcrossTokenRotation(t *testing.T) {
+	channel := Channel{Name: "ops", Provider: "telegram", ChatID: "-10042", token: "123:old-secret"}
+	original := channel.Route()
+	channel.token = "123:new-secret"
+	if channel.Route() != original {
+		t.Fatal("rotating credentials changed the bot or chat identity")
+	}
+	channel.ChatID = "-10043"
+	if channel.Route().Destination == original.Destination || channel.Route().Bot != original.Bot {
+		t.Fatal("another chat must be a distinct destination sharing the same bot quota")
+	}
+	channel.ChatID, channel.token = "-10042", "456:new-secret"
+	if channel.Route().Destination == original.Destination || channel.Route().Bot == original.Bot {
+		t.Fatal("replacing the bot must change both identities")
+	}
+}
+
 func TestLoadConfig(t *testing.T) {
 	const body = "alerting:\n  silence_period: 2h\n  channels:\n    - {name: ops, provider: telegram, token_env: BOT, chat_id: a}\n    - {name: pager, provider: telegram, token_env: BOT, chat_id: b, silence_period: 15m}\n"
 	path := filepath.Join(t.TempDir(), "alerts.yaml")

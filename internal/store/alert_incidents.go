@@ -4,6 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"time"
+
+	"pulse/internal/model"
 )
 
 const alertSchema = `
@@ -43,6 +45,19 @@ const targetHealth = `CASE
 
 const proberEvidence = "SELECT name AS prober,'' AS target, CASE WHEN last_seen < :cutoff THEN 'DOWN' ELSE 'UP' END AS status FROM probers"
 const targetEvidence = "SELECT t.prober,t.name," + targetHealth + " FROM targets t JOIN probers p ON p.name=t.prober WHERE t.name<>''"
+
+func (s *sqliteStore) closeOnBatchRecovery(ctx context.Context, tx *sql.Tx, prober string, r model.Result, now time.Time) error {
+	// A replayed or stale UP must not split an ongoing outage. Use the same
+	// freshness and maintenance checks as dispatch, plus the sample watermark.
+	_, err := tx.ExecContext(ctx, `UPDATE alert_incident SET closed=:now, eligible=0
+		WHERE prober=:prober AND target=:target AND closed=0 AND EXISTS (
+			SELECT 1 FROM targets t JOIN probers p ON p.name=t.prober
+			WHERE t.prober=:prober AND t.name=:target AND t.latest_at=:sample
+			AND (`+targetHealth+`)='UP')`,
+		sql.Named("now", now.UnixNano()), sql.Named("prober", prober), sql.Named("target", r.Target),
+		sql.Named("sample", r.At.UnixNano()), sql.Named("cutoff", now.Add(-s.cfg.AlertPolicy.StaleAfter).UnixNano()))
+	return err
+}
 
 // Discard stable subjects in the read query. An idle viewer must not update
 // SQLite (including its incident ID sequence) every second of a long outage.
