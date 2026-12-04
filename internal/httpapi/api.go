@@ -205,6 +205,7 @@ func (h *handler) ingest(w http.ResponseWriter, r *http.Request) {
 	h.logger.Debug("ingest ok", "prober", batch.Prober.Name, "results", len(batch.Results), "new", stored)
 
 	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set(model.InventoryFeatureHeader, model.WindowFeature)
 	w.WriteHeader(http.StatusNoContent)
 }
 

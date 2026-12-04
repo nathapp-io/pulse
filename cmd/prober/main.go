@@ -85,7 +85,11 @@ func main() {
 		defer mu.RUnlock()
 		out := make([]model.TargetSpec, 0, len(current))
 		for name, rt := range current {
-			out = append(out, model.TargetSpec{Name: name, Group: rt.cfg.Group, Type: rt.cfg.Type})
+			windows := make([]model.MaintenanceWindow, 0, len(rt.cfg.Maintenance))
+			for _, w := range rt.cfg.Maintenance {
+				windows = append(windows, model.MaintenanceWindow{From: w.From.UTC(), To: w.To.UTC()})
+			}
+			out = append(out, model.TargetSpec{Name: name, Group: rt.cfg.Group, Type: rt.cfg.Type, MaintenanceWindows: &windows})
 		}
 		return out, currentHash
 	}

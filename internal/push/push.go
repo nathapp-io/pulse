@@ -78,6 +78,7 @@ type Client struct {
 
 	// Only the delivery loop takes inventory snapshots, including during its final flush.
 	lastInventoryRevision int64
+	windowSupport         bool
 
 	// now is injectable for tests.
 	now func() time.Time
@@ -322,6 +323,14 @@ func (c *Client) flush(ctx context.Context) error {
 }
 
 func (c *Client) post(ctx context.Context, batch model.Batch) error {
+	if !c.windowSupport && batch.Targets != nil {
+		targets := make([]model.TargetSpec, len(batch.Targets))
+		copy(targets, batch.Targets)
+		for i := range targets {
+			targets[i].MaintenanceWindows = nil
+		}
+		batch.Targets = targets
+	}
 	body, err := json.Marshal(batch)
 	if err != nil {
 		return fmt.Errorf("encode batch: %w", err)
@@ -343,8 +352,12 @@ func (c *Client) post(ctx context.Context, batch model.Batch) error {
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+		if resp.StatusCode == http.StatusBadRequest {
+			c.windowSupport = false
+		}
 		return fmt.Errorf("push: viewer returned %s", resp.Status)
 	}
+	c.windowSupport = resp.Header.Get(model.InventoryFeatureHeader) == model.WindowFeature
 	return nil
 }
 

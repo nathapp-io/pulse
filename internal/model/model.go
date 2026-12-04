@@ -20,10 +20,21 @@ type ProberInfo struct {
 }
 
 // TargetSpec is the configuration of one target as the prober sees it.
+type MaintenanceWindow struct {
+	From time.Time `json:"from"`
+	To   time.Time `json:"to"`
+}
+
+func (w MaintenanceWindow) Contains(at time.Time) bool { return !at.Before(w.From) && at.Before(w.To) }
+
+const InventoryFeatureHeader = "Pulse-Inventory-Features"
+const WindowFeature = "maintenance-windows"
+
 type TargetSpec struct {
-	Name  string `json:"name"`
-	Group string `json:"group"`
-	Type  string `json:"type"`
+	MaintenanceWindows *[]MaintenanceWindow `json:"maintenance_windows,omitempty"`
+	Name               string               `json:"name"`
+	Group              string               `json:"group"`
+	Type               string               `json:"type"`
 }
 
 // Result is one probe execution.
@@ -79,6 +90,16 @@ func (b Batch) Validate() error {
 		errs = append(errs, fmt.Errorf("results must not exceed %d per batch", MaxBatchResults))
 	}
 
+	for _, t := range b.Targets {
+		if t.MaintenanceWindows != nil {
+			for _, w := range *t.MaintenanceWindows {
+				if w.From.IsZero() || !w.To.After(w.From) {
+					errs = append(errs, errors.New("invalid maintenance window"))
+					break
+				}
+			}
+		}
+	}
 	seen := make(map[string]struct{}, len(b.Results))
 	for i, r := range b.Results {
 		if strings.TrimSpace(r.Target) == "" {
