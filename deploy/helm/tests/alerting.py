@@ -41,6 +41,8 @@ class Alerting(unittest.TestCase):
             for d in docs:
                 if d["kind"] == "Deployment":
                     self.assertNotIn("PULSE_ALERT_CONFIG", str(d))
+                if d["kind"] == "NetworkPolicy" and d["metadata"]["name"].endswith("-viewer"):
+                    self.assertEqual({p["port"] for r in d["spec"]["egress"] for p in r["ports"]}, {53})
 
     def test_durability_guards(self):
         for change in ({"persistence": {"enabled": False}}, {"replicaCount": 2},
