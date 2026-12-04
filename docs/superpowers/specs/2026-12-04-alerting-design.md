@@ -6,7 +6,24 @@ Design draft for review, 2026-12-04.
 
 The viewer sends alerts to all configured destinations. A provider describes how to send, and a channel names a particular destination. The first release supports multiple Telegram chats, including chats that share a bot. Later providers such as Slack, email, and SMS use the same incident and delivery policy. Each provider translates its own errors and rate limits.
 
-An operator configures a stable channel name, provider, chat ID, and a reference to a bot token held in a secret. One viewer-wide reminder interval applies to all channels and defaults to 30 minutes. Retry timing uses built-in defaults. Alerting is opt-in and requires a single viewer with persistent SQLite so pending sends and cooldowns survive restarts.
+An operator configures a stable channel name, provider, chat ID, and a reference to a bot token held in a secret. Alerting is opt-in and requires a single viewer with persistent SQLite so pending sends and cooldowns survive restarts.
+
+Set `alerting.silence_period` in the viewer configuration to control how long a channel waits after a successful outage alert or reminder. A channel inherits this setting unless it supplies its own `silence_period`. The viewer default is `30m` when omitted. Both settings accept positive Go durations such as `90s`, `15m`, or `2h`. Reject invalid or nonpositive values at configuration load and identify the offending setting. Retry delays are independent of this period, and recovery can be sent immediately.
+
+```yaml
+alerting:
+  silence_period: 2h
+  channels:
+    - name: ops
+      provider: telegram
+      token_env: PULSE_TELEGRAM_TOKEN
+      chat_id: "-1000000000001"
+    - name: on-call
+      provider: telegram
+      token_env: PULSE_TELEGRAM_TOKEN
+      chat_id: "-1000000000002"
+      silence_period: 15m
+```
 
 ## Incident behavior
 
@@ -36,5 +53,6 @@ A hosted ntfy topic would minimize setup for a single mobile destination. Direct
 3. Recover before chat B's first send succeeds. Pending retries stop, chat A receives recovery, and B receives neither a stale outage nor a standalone recovery.
 4. Simulate rate limiting, a permanent rejection, and a prober disconnect. Verify the requested delay, a visible terminal failure, and one prober incident covering its stale targets.
 5. Start maintenance while an outage retry is pending. Verify that the due retry waits through the window. A fresh DOWN releases it and a fresh UP cancels it.
+6. Load the example configuration. If both chats acknowledge an outage at 10:00, ops is due at 12:00 and on-call at 10:15. Omit both silence settings to verify the 30-minute fallback. Try `0s`, `-5m`, and a malformed duration at each level and verify that configuration validation fails.
 
 Telegram rate-limit response fields are documented in the [Telegram Bot API](https://core.telegram.org/bots/api#responseparameters).
