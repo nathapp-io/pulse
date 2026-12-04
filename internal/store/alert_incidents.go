@@ -35,7 +35,7 @@ const alertEvidence = `
  SELECT t.prober,t.name,CASE
  WHEN NOT t.active THEN 'ARCHIVED'
  WHEN p.last_seen < :cutoff OR t.alert_windows IS NULL OR r.at IS NULL OR r.maintenance THEN 'HOLD'
- WHEN r.at < p.alert_floor THEN 'HOLD'
+ WHEN r.at < MAX(p.alert_floor,t.alert_min_at) THEN 'HOLD'
  WHEN EXISTS(SELECT 1 FROM json_each(t.alert_windows) w
    WHERE json_extract(w.value,'$[0]')<=:now AND json_extract(w.value,'$[1]')>MIN(:now,r.at)) THEN 'HOLD'
  ELSE t.state END

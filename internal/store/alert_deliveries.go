@@ -135,6 +135,21 @@ func (s *sqliteStore) configureRoutes(ctx context.Context) error {
 		if _, err := tx.ExecContext(ctx, `UPDATE alert_delivery AS d SET state='retired' WHERE state NOT IN ('retired','done') AND NOT EXISTS(SELECT 1 FROM live_alert_routes r WHERE r.name=d.channel AND r.destination=d.destination)`); err != nil {
 			return err
 		}
+		// Start newly added destinations on current incidents. Repointing a channel
+		// creates an opening for its new recipient; never replay the old cursor.
+		now := time.Now().UnixNano()
+		if s.cfg.AlertPolicy != nil {
+			for _, r := range s.cfg.AlertPolicy.Routes {
+				_, err := tx.ExecContext(ctx, `INSERT INTO alert_delivery(incident,channel,destination,bot,period,created,due)
+    SELECT id,?,?,?,?,?,? FROM alert_incident WHERE closed=0
+    ON CONFLICT(incident,channel) DO UPDATE SET destination=excluded.destination,bot=excluded.bot,
+    period=excluded.period,event='outage',created=excluded.created,due=excluded.due,ack=0,attempts=0,
+    reason='',state='pending',fence=fence+1 WHERE state='retired'`, r.Name, r.Destination, r.Bot, int64(r.SilencePeriod), now, now)
+				if err != nil {
+					return err
+				}
+			}
+		}
 		_, err := tx.ExecContext(ctx, `UPDATE alert_delivery AS d SET period=r.period, due=CASE WHEN d.state='sleeping' THEN d.ack+r.period ELSE d.due END FROM live_alert_routes r WHERE r.name=d.channel AND r.destination=d.destination AND d.period<>r.period`)
 		return err
 	})
