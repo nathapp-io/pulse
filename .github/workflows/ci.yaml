@@ -107,6 +107,9 @@ jobs:
           PY
           go run ./cmd/prober --config /tmp/prober-config.yaml --check
 
+      - name: viewer alert config, secrets and egress
+        run: python3 deploy/helm/tests/alerting.py
+
       - name: split deployments (viewer-only, prober-only)
         run: python3 deploy/helm/tests/topology.py
 

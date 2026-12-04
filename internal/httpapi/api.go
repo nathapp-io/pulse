@@ -23,6 +23,7 @@ import (
 
 // Config is the API's authentication and limit configuration.
 type Config struct {
+	Metrics http.Handler
 	// Ingest authorises prober pushes, optionally binding each token to one
 	// prober name. Required: an open ingest endpoint accepts fabricated history.
 	Ingest *ingestauth.Store
@@ -89,6 +90,9 @@ func New(v *viewer.Viewer, cfg Config, logger *slog.Logger) http.Handler {
 	mux.HandleFunc("/api/v1/status", h.read(h.status))
 	mux.HandleFunc("/api/v1/history", h.read(h.history))
 	mux.HandleFunc("/healthz", h.healthz)
+	if cfg.Metrics != nil {
+		mux.HandleFunc("/metrics", h.read(cfg.Metrics.ServeHTTP))
+	}
 
 	// The UI is embedded in the binary: same origin as the API, same auth.
 	assets := http.FileServer(http.FS(ui.FS()))
@@ -205,6 +209,7 @@ func (h *handler) ingest(w http.ResponseWriter, r *http.Request) {
 	h.logger.Debug("ingest ok", "prober", batch.Prober.Name, "results", len(batch.Results), "new", stored)
 
 	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set(model.InventoryFeatureHeader, model.WindowFeature)
 	w.WriteHeader(http.StatusNoContent)
 }
 

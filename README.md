@@ -97,7 +97,7 @@ Decisions taken 2026-11-16:
 
 | # | Decision |
 |---|---|
-| D1 | v1 is UI-only: no alerting. Notifier interface stubbed, no implementation. |
+| D1 | Optional viewer alerting sends outages, reminders and recoveries to multiple Telegram chats. Configure the silence period globally or per chat. [Alert setup](docs/runbook.md#viewer-alerts) |
 | D2 | **Push only.** Prober → viewer over HTTP(S). Viewer never calls a prober. |
 | D3 | **History lives in the viewer**, in a **pluggable store**: `memory` (bounded rings, zero setup, lost on restart) or `sqlite` (durable file). Same interface, same API. |
 | D4 | Viewer auth: **HTTP Basic from env** (`PULSE_AUTH_USER` / `PULSE_AUTH_PASSWORD`, or `PULSE_AUTH_PASSWORD_HASH` for bcrypt). |

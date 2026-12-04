@@ -1,3 +1,8 @@
 {{- /* Renders nothing: fails the release early on an unsafe combination. */ -}}
+{{- if and .Values.viewer.enabled .Values.viewer.alerting.existingConfigMap -}}
+{{- if or (ne .Values.viewer.store "sqlite") (not .Values.viewer.persistence.enabled) (ne (int .Values.viewer.replicaCount) 1) -}}
+{{- fail "viewer alerting requires persistent SQLite and exactly one viewer replica" -}}
+{{- end -}}
+{{- end -}}
 {{- include "pulse.validate" . -}}
 {{- include "pulse.validateSecrets" . -}}

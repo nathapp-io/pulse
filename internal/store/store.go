@@ -17,7 +17,9 @@ import (
 	"sort"
 	"time"
 
+	"pulse/internal/alerting"
 	"pulse/internal/model"
+	"strings"
 )
 
 // UptimeWindows are the rolling windows reported to the UI and the API.
@@ -35,6 +37,7 @@ const LatencyWindow = time.Hour
 
 // Config selects and tunes a backend.
 type Config struct {
+	AlertPolicy *alerting.Policy
 	// Kind is "memory" or "sqlite".
 	Kind string
 	// Path is the SQLite file (sqlite only).
@@ -69,6 +72,9 @@ func (c *Config) applyDefaults() {
 // Open builds the configured backend.
 func Open(cfg Config) (Store, error) {
 	cfg.applyDefaults()
+	if cfg.AlertPolicy != nil && (cfg.Kind != "sqlite" || cfg.Path == "" || strings.Contains(cfg.Path, ":memory:") || strings.Contains(cfg.Path, "?")) {
+		return nil, errors.New("alerting requires a persistent SQLite file")
+	}
 	switch cfg.Kind {
 	case "memory":
 		return newMemory(cfg), nil

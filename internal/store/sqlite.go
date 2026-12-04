@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 
@@ -82,8 +83,9 @@ type sqliteStore struct {
 	cfg Config
 	db  *sql.DB
 
-	mu        sync.Mutex // one writer at a time; reads are serialised by MaxOpenConns
-	lastPrune time.Time
+	mu             sync.Mutex // one writer at a time; reads are serialised by MaxOpenConns
+	lastPrune      time.Time
+	lastAlertSweep time.Time
 }
 
 func openSQLite(cfg Config) (*sqliteStore, error) {
@@ -100,7 +102,12 @@ func openSQLite(cfg Config) (*sqliteStore, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("migrate sqlite: %w", err)
 	}
-	return &sqliteStore{cfg: cfg, db: db}, nil
+	s := &sqliteStore{cfg: cfg, db: db}
+	if err := s.configureRoutes(context.Background()); err != nil {
+		db.Close()
+		return nil, err
+	}
+	return s, nil
 }
 
 // Older databases had no declaration marker: preserve their visible targets
@@ -112,17 +119,21 @@ func migrateSQLite(db *sql.DB) error {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	if _, err := tx.Exec(schema); err != nil {
+	if _, err := tx.Exec(schema + alertSchema); err != nil {
 		return err
 	}
 	for _, c := range []struct{ table, name, definition string }{
 		{"results", "maintenance", "INTEGER NOT NULL DEFAULT 0"},
 		{"probers", "declared", "INTEGER NOT NULL DEFAULT 0"},
+		{"targets", "alert_windows", "TEXT"},
+		{"targets", "alert_min_at", "INTEGER NOT NULL DEFAULT 0"},
+		{"probers", "alert_floor", "INTEGER NOT NULL DEFAULT 0"},
 		{"targets", "active", "INTEGER NOT NULL DEFAULT 1"},
 		{"targets", "latest_at", "INTEGER"},
 		{"targets", "before_run", "INTEGER"},
 		{"probers", "inventory_versioned", "INTEGER NOT NULL DEFAULT 0"},
 		{"probers", "inventory_order", "INTEGER"},
+		{"targets", "latest_maintenance", "INTEGER"},
 	} {
 		var exists bool
 		if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM pragma_table_info(?) WHERE name=?)`, c.table, c.name).Scan(&exists); err != nil {
@@ -136,6 +147,8 @@ func migrateSQLite(db *sql.DB) error {
 		}
 		var backfill string
 		switch c.name {
+		case "latest_maintenance":
+			backfill = `UPDATE targets AS t SET latest_maintenance=(SELECT maintenance FROM results r WHERE r.prober=t.prober AND r.target=t.name AND r.at=t.latest_at)`
 		case "latest_at":
 			backfill = backfillLatest
 		case "before_run":
@@ -193,6 +206,14 @@ func (s *sqliteStore) Ingest(ctx context.Context, b model.Batch, receivedAt time
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	if s.cfg.AlertPolicy != nil {
+		if err := s.reconcileIncidents(ctx, tx, receivedAt, b.Prober.Name, false); err != nil {
+			return 0, err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE probers SET alert_floor=MAX(alert_floor,?) WHERE name=? AND last_seen<?`, receivedAt.UnixNano(), b.Prober.Name, receivedAt.Add(-s.cfg.AlertPolicy.StaleAfter).UnixNano()); err != nil {
+			return 0, err
+		}
+	}
 	labels, err := json.Marshal(b.Prober.Labels)
 	if err != nil {
 		return 0, fmt.Errorf("encode labels: %w", err)
@@ -209,13 +230,18 @@ func (s *sqliteStore) Ingest(ctx context.Context, b model.Batch, receivedAt time
 	}
 
 	if b.Targets != nil {
-		if err := reconcileSQLite(ctx, tx, b); err != nil {
+		if err := reconcileSQLite(ctx, tx, b, receivedAt); err != nil {
 			return 0, err
 		}
 	}
 
 	stored := 0
-	for _, r := range b.Results {
+	results := b.Results
+	if s.cfg.AlertPolicy != nil && len(results) > 1 {
+		results = slices.Clone(results)
+		slices.SortFunc(results, func(a, b model.Result) int { return a.At.Compare(b.At) })
+	}
+	for i, r := range results {
 		phase, err := json.Marshal(r.PhaseMS)
 		if err != nil {
 			return 0, fmt.Errorf("encode phases for %s: %w", r.Target, err)
@@ -267,8 +293,20 @@ func (s *sqliteStore) Ingest(ctx context.Context, b model.Batch, receivedAt time
 		if err := recordSQLite(ctx, tx, b.Prober.Name, r); err != nil {
 			return 0, fmt.Errorf("update state for %q: %w", r.Target, err)
 		}
+		// The final reconciliation sees only the latest state. Preserve an
+		// intervening confirmed recovery before a newer DOWN replaces it.
+		if s.cfg.AlertPolicy != nil && i+1 < len(results) && r.State == "UP" && !r.Maintenance {
+			if err := s.closeOnBatchRecovery(ctx, tx, b.Prober.Name, r, receivedAt); err != nil {
+				return 0, err
+			}
+		}
 	}
 
+	if s.cfg.AlertPolicy != nil {
+		if err := s.reconcileIncidents(ctx, tx, receivedAt, b.Prober.Name, true); err != nil {
+			return 0, err
+		}
+	}
 	if err := tx.Commit(); err != nil {
 		return 0, fmt.Errorf("commit: %w", err)
 	}
@@ -278,7 +316,7 @@ func (s *sqliteStore) Ingest(ctx context.Context, b model.Batch, receivedAt time
 	return stored, nil
 }
 
-func reconcileSQLite(ctx context.Context, tx *sql.Tx, b model.Batch) error {
+func reconcileSQLite(ctx context.Context, tx *sql.Tx, b model.Batch, receivedAt time.Time) error {
 	order := declarationOrder(b)
 	accepted, err := tx.ExecContext(ctx, `UPDATE probers SET declared=1, config_hash=?, inventory_versioned=?, inventory_order=?
 		WHERE name=? AND (inventory_order IS NULL OR (?,?) > (inventory_versioned,inventory_order))`,
@@ -293,14 +331,35 @@ func reconcileSQLite(ctx context.Context, tx *sql.Tx, b model.Batch) error {
 	if n == 0 {
 		return nil
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE targets SET active=0 WHERE prober=?`, b.Prober.Name); err != nil {
+	// Inventory reloads can remove a window before the next sample. Retain
+	// the part of the previous schedule that has already elapsed.
+	if _, err := tx.ExecContext(ctx, `UPDATE targets SET alert_min_at=MAX(alert_min_at,
+ COALESCE((SELECT MAX(MIN(json_extract(value,'$[1]'),?)) FROM json_each(alert_windows)
+ WHERE json_extract(value,'$[0]')<=?),0))
+ WHERE prober=? AND alert_windows IS NOT NULL AND alert_windows<>'[]'`,
+		receivedAt.UnixNano(), receivedAt.UnixNano(), b.Prober.Name); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE targets SET alert_min_at=CASE WHEN active=0 THEN MAX(alert_min_at,?,COALESCE(latest_at+1,0)) ELSE alert_min_at END,active=0 WHERE prober=?`, receivedAt.UnixNano(), b.Prober.Name); err != nil {
 		return fmt.Errorf("reconcile active targets: %w", err)
 	}
 	for _, spec := range b.Targets {
+		var schedule any
+		if spec.MaintenanceWindows != nil {
+			intervals := make([][2]int64, 0, len(*spec.MaintenanceWindows))
+			for _, w := range *spec.MaintenanceWindows {
+				intervals = append(intervals, [2]int64{w.From.UnixNano(), w.To.UnixNano()})
+			}
+			encoded, err := json.Marshal(intervals)
+			if err != nil {
+				return err
+			}
+			schedule = string(encoded)
+		}
 		if _, err := tx.ExecContext(ctx, `
-			INSERT INTO targets(prober, name, grp, typ, state, since) VALUES(?,?,?,?,'UNKNOWN',0)
-			ON CONFLICT(prober, name) DO UPDATE SET grp=excluded.grp, typ=excluded.typ, active=1`,
-			b.Prober.Name, spec.Name, spec.Group, spec.Type,
+			INSERT INTO targets(prober, name, grp, typ, state, since,alert_windows) VALUES(?,?,?,?,'UNKNOWN',0,?)
+			ON CONFLICT(prober, name) DO UPDATE SET grp=excluded.grp, typ=excluded.typ, active=1,alert_min_at=CASE WHEN targets.alert_windows IS NULL AND excluded.alert_windows IS NOT NULL THEN MAX(targets.alert_min_at,?,COALESCE(targets.latest_at+1,0)) ELSE targets.alert_min_at END,alert_windows=excluded.alert_windows`,
+			b.Prober.Name, spec.Name, spec.Group, spec.Type, schedule, receivedAt.UnixNano(),
 		); err != nil {
 			return fmt.Errorf("upsert target %q: %w", spec.Name, err)
 		}
@@ -346,11 +405,12 @@ func recordSQLite(ctx context.Context, tx *sql.Tx, prober string, r model.Result
 	}
 	// Results never change an existing target's membership. For a new name,
 	// infer membership only if the prober has never supplied a target list.
-	_, err = tx.ExecContext(ctx, `INSERT INTO targets(prober,name,state,since,latest_at,before_run,active)
-		SELECT name,?,?,?,?,?, NOT declared FROM probers WHERE name=?
+	_, err = tx.ExecContext(ctx, `INSERT INTO targets(prober,name,state,since,latest_at,before_run,latest_maintenance,active)
+		SELECT name,?,?,?,?,?,?, NOT declared FROM probers WHERE name=?
 		ON CONFLICT(prober,name) DO UPDATE SET state=excluded.state, since=excluded.since,
-			latest_at=excluded.latest_at, before_run=excluded.before_run`,
-		r.Target, run.state, run.since.UnixNano(), run.latest.UnixNano(), before, prober)
+			latest_at=excluded.latest_at, before_run=excluded.before_run,
+ latest_maintenance=CASE WHEN targets.latest_at IS NULL OR excluded.latest_at>targets.latest_at THEN excluded.latest_maintenance ELSE targets.latest_maintenance END`,
+		r.Target, run.state, run.since.UnixNano(), run.latest.UnixNano(), before, r.Maintenance, prober)
 	return err
 }
 
@@ -374,6 +434,13 @@ func (s *sqliteStore) pruneLocked(ctx context.Context, now time.Time) error {
 		if _, err := s.db.ExecContext(ctx, query, job.cutoff); err != nil {
 			return fmt.Errorf("prune %s: %w", job.table, err)
 		}
+	}
+	cutoff := now.Add(-s.cfg.Retention).UnixNano()
+	if _, err := s.db.ExecContext(ctx, `DELETE FROM alert_delivery WHERE state IN ('done','dead','retired') AND incident IN (SELECT id FROM alert_incident WHERE closed>0 AND closed<?)`, cutoff); err != nil {
+		return err
+	}
+	if _, err := s.db.ExecContext(ctx, `DELETE FROM alert_incident WHERE closed>0 AND closed<? AND NOT EXISTS(SELECT 1 FROM alert_delivery d WHERE d.incident=alert_incident.id)`, cutoff); err != nil {
+		return err
 	}
 	return nil
 }

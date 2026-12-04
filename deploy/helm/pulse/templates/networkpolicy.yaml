@@ -59,10 +59,15 @@ spec:
           port: {{ .Values.viewer.port }}
     {{- end }}
   egress:
-    # DNS only: the viewer answers requests, it never calls out.
+    # DNS is always permitted. Alert delivery also requires outbound HTTPS.
     - ports:
         - protocol: UDP
           port: 53
         - protocol: TCP
           port: 53
+    {{- if .Values.viewer.alerting.existingConfigMap }}
+    - ports:
+        - protocol: TCP
+          port: 443
+    {{- end }}
 {{- end }}
