@@ -29,6 +29,7 @@ type Outcome struct {
 	BotLimited bool
 }
 type Delivery struct {
+	Expired    bool
 	ID         int64
 	ClaimToken int64
 	Channel    string

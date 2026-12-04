@@ -100,7 +100,12 @@ func openSQLite(cfg Config) (*sqliteStore, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("migrate sqlite: %w", err)
 	}
-	return &sqliteStore{cfg: cfg, db: db}, nil
+	s := &sqliteStore{cfg: cfg, db: db}
+	if err := s.configureRoutes(context.Background()); err != nil {
+		db.Close()
+		return nil, err
+	}
+	return s, nil
 }
 
 // Older databases had no declaration marker: preserve their visible targets
@@ -401,6 +406,13 @@ func (s *sqliteStore) pruneLocked(ctx context.Context, now time.Time) error {
 		if _, err := s.db.ExecContext(ctx, query, job.cutoff); err != nil {
 			return fmt.Errorf("prune %s: %w", job.table, err)
 		}
+	}
+	cutoff := now.Add(-s.cfg.Retention).UnixNano()
+	if _, err := s.db.ExecContext(ctx, `DELETE FROM alert_delivery WHERE state IN ('done','dead','retired') AND incident IN (SELECT id FROM alert_incident WHERE closed>0 AND closed<?)`, cutoff); err != nil {
+		return err
+	}
+	if _, err := s.db.ExecContext(ctx, `DELETE FROM alert_incident WHERE closed>0 AND closed<? AND NOT EXISTS(SELECT 1 FROM alert_delivery d WHERE d.incident=alert_incident.id)`, cutoff); err != nil {
+		return err
 	}
 	return nil
 }
