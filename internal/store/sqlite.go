@@ -112,12 +112,14 @@ func migrateSQLite(db *sql.DB) error {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	if _, err := tx.Exec(schema); err != nil {
+	if _, err := tx.Exec(schema + alertSchema); err != nil {
 		return err
 	}
 	for _, c := range []struct{ table, name, definition string }{
 		{"results", "maintenance", "INTEGER NOT NULL DEFAULT 0"},
 		{"probers", "declared", "INTEGER NOT NULL DEFAULT 0"},
+		{"targets", "alert_windows", "TEXT"},
+		{"probers", "alert_floor", "INTEGER NOT NULL DEFAULT 0"},
 		{"targets", "active", "INTEGER NOT NULL DEFAULT 1"},
 		{"targets", "latest_at", "INTEGER"},
 		{"targets", "before_run", "INTEGER"},
@@ -193,6 +195,14 @@ func (s *sqliteStore) Ingest(ctx context.Context, b model.Batch, receivedAt time
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	if s.cfg.AlertPolicy != nil {
+		if err := s.reconcileIncidents(ctx, tx, receivedAt); err != nil {
+			return 0, err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE probers SET alert_floor=MAX(alert_floor,last_seen+?) WHERE name=? AND last_seen<?`, int64(s.cfg.AlertPolicy.StaleAfter), b.Prober.Name, receivedAt.Add(-s.cfg.AlertPolicy.StaleAfter).UnixNano()); err != nil {
+			return 0, err
+		}
+	}
 	labels, err := json.Marshal(b.Prober.Labels)
 	if err != nil {
 		return 0, fmt.Errorf("encode labels: %w", err)
@@ -269,6 +279,11 @@ func (s *sqliteStore) Ingest(ctx context.Context, b model.Batch, receivedAt time
 		}
 	}
 
+	if s.cfg.AlertPolicy != nil {
+		if err := s.reconcileIncidents(ctx, tx, receivedAt); err != nil {
+			return 0, err
+		}
+	}
 	if err := tx.Commit(); err != nil {
 		return 0, fmt.Errorf("commit: %w", err)
 	}
@@ -297,10 +312,22 @@ func reconcileSQLite(ctx context.Context, tx *sql.Tx, b model.Batch) error {
 		return fmt.Errorf("reconcile active targets: %w", err)
 	}
 	for _, spec := range b.Targets {
+		var schedule any
+		if spec.MaintenanceWindows != nil {
+			intervals := make([][2]int64, 0, len(*spec.MaintenanceWindows))
+			for _, w := range *spec.MaintenanceWindows {
+				intervals = append(intervals, [2]int64{w.From.UnixNano(), w.To.UnixNano()})
+			}
+			encoded, err := json.Marshal(intervals)
+			if err != nil {
+				return err
+			}
+			schedule = string(encoded)
+		}
 		if _, err := tx.ExecContext(ctx, `
-			INSERT INTO targets(prober, name, grp, typ, state, since) VALUES(?,?,?,?,'UNKNOWN',0)
-			ON CONFLICT(prober, name) DO UPDATE SET grp=excluded.grp, typ=excluded.typ, active=1`,
-			b.Prober.Name, spec.Name, spec.Group, spec.Type,
+			INSERT INTO targets(prober, name, grp, typ, state, since,alert_windows) VALUES(?,?,?,?,'UNKNOWN',0,?)
+			ON CONFLICT(prober, name) DO UPDATE SET grp=excluded.grp, typ=excluded.typ, active=1,alert_windows=excluded.alert_windows`,
+			b.Prober.Name, spec.Name, spec.Group, spec.Type, schedule,
 		); err != nil {
 			return fmt.Errorf("upsert target %q: %w", spec.Name, err)
 		}
