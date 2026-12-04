@@ -1,0 +1,13 @@
+# Mount on the viewer and set PULSE_ALERT_CONFIG to the mounted file path.
+alerting:
+  silence_period: 2h
+  channels:
+    - name: ops
+      provider: telegram
+      token_env: PULSE_TELEGRAM_TOKEN
+      chat_id: "-1000000000001"
+    - name: on-call
+      provider: telegram
+      token_env: PULSE_TELEGRAM_TOKEN
+      chat_id: "-1000000000002"
+      silence_period: 15m

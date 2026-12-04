@@ -11,6 +11,12 @@
 imagePullSecrets: []
 
 viewer:
+  # The ConfigMap key alerts.yaml contains channel settings and references to
+  # environment variables supplied by the existing Secrets below.
+  alerting:
+    existingConfigMap: ""
+    tokenSecrets: {}
+    # TELEGRAM_BOT_TOKEN: {name: pulse-alerts, key: bot-token}
   # false for a prober-only release that pushes to a viewer elsewhere
   # (set prober.viewerUrl and an ingest token the remote viewer accepts).
   enabled: true

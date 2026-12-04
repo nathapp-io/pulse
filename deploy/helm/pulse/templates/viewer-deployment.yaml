@@ -49,6 +49,17 @@ spec:
               containerPort: {{ .Values.viewer.port }}
               protocol: TCP
           env:
+            {{- if .Values.viewer.alerting.existingConfigMap }}
+            - name: PULSE_ALERT_CONFIG
+              value: /etc/pulse-alerts/alerts.yaml
+            {{- range $env, $ref := .Values.viewer.alerting.tokenSecrets }}
+            - name: {{ $env | quote }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ required "alerting token secret name is required" $ref.name | quote }}
+                  key: {{ required "alerting token secret key is required" $ref.key | quote }}
+            {{- end }}
+            {{- end }}
             - name: PULSE_LISTEN
               value: ":{{ .Values.viewer.port }}"
             - name: PULSE_LOG_LEVEL
@@ -118,6 +129,11 @@ spec:
           resources:
             {{- toYaml .Values.viewer.resources | nindent 12 }}
           volumeMounts:
+            {{- if .Values.viewer.alerting.existingConfigMap }}
+            - name: alert-config
+              mountPath: /etc/pulse-alerts
+              readOnly: true
+            {{- end }}
             - name: data
               mountPath: /var/lib/pulse
             {{- if .Values.viewer.ingest.existingTokensSecret }}
@@ -126,6 +142,14 @@ spec:
               readOnly: true
             {{- end }}
       volumes:
+        {{- if .Values.viewer.alerting.existingConfigMap }}
+        - name: alert-config
+          configMap:
+            name: {{ .Values.viewer.alerting.existingConfigMap | quote }}
+            items:
+              - key: alerts.yaml
+                path: alerts.yaml
+        {{- end }}
         - name: data
           {{- if .Values.viewer.persistence.enabled }}
           persistentVolumeClaim:
