@@ -19,7 +19,7 @@ func advanceDeliveries(ctx context.Context, tx *sql.Tx, now int64) error {
 		args  []any
 	}{
 		{`UPDATE alert_delivery SET state='pending', reason='unknown',due=? WHERE state='sending' AND due<=?`, []any{now, now}},
-		{`UPDATE alert_delivery SET state='retired' WHERE state NOT IN ('done','retired') AND incident IN (SELECT id FROM alert_incident WHERE retired=1)`, nil},
+		{`UPDATE alert_delivery SET state='retired' WHERE state NOT IN ('sending','done','retired') AND incident IN (SELECT id FROM alert_incident WHERE retired=1)`, nil},
 		{`UPDATE alert_delivery AS d SET state=CASE WHEN ack>0 THEN 'pending' ELSE 'done' END,
  event=CASE WHEN ack>0 THEN 'recovery' ELSE event END, attempts=0,
  created=i.closed,due=i.closed FROM alert_incident i WHERE i.id=d.incident AND i.closed<>0 AND i.retired=0
@@ -38,8 +38,11 @@ func advanceDeliveries(ctx context.Context, tx *sql.Tx, now int64) error {
 func (s *sqliteStore) Claim(ctx context.Context, now time.Time) (*alerting.Delivery, error) {
 	var claimed *alerting.Delivery
 	err := s.alertTx(ctx, func(tx *sql.Tx) error {
-		if err := s.reconcileIncidents(ctx, tx, now); err != nil {
-			return err
+		if s.lastAlertSweep.IsZero() || now.Before(s.lastAlertSweep) || now.Sub(s.lastAlertSweep) >= time.Second {
+			if err := s.reconcileIncidents(ctx, tx, now, "", true); err != nil {
+				return err
+			}
+			s.lastAlertSweep = now
 		}
 		n := now.UnixNano()
 		if err := advanceDeliveries(ctx, tx, n); err != nil {
@@ -49,11 +52,14 @@ func (s *sqliteStore) Claim(ctx context.Context, now time.Time) (*alerting.Deliv
 		var created int64
 		err := tx.QueryRowContext(ctx, `SELECT d.id,i.id,d.channel,d.event,i.prober,i.target,d.created,d.attempts+1,d.fence+1
    FROM alert_delivery d JOIN alert_incident i ON d.incident=i.id
-   WHERE d.state='pending' AND i.retired=0 AND (d.created<=? OR
-    (d.due<=? AND (d.event='recovery' OR i.eligible=1)
-     AND NOT EXISTS(SELECT 1 FROM alert_throttle t WHERE t.bot=d.bot AND t.until_at>?)
+   WHERE d.state='pending' AND i.retired=0 AND (d.created<=:expires OR
+    (d.due<=:now AND (d.event='recovery' OR (i.eligible=1 AND
+     ((i.target='' AND EXISTS(SELECT 1 FROM probers p WHERE p.name=i.prober AND p.last_seen<:cutoff))
+      OR (i.target<>'' AND EXISTS(SELECT 1 FROM targets t JOIN probers p ON p.name=t.prober
+           WHERE t.prober=i.prober AND t.name=i.target AND (`+targetHealth+`)='DOWN')))))
+     AND NOT EXISTS(SELECT 1 FROM alert_throttle t WHERE t.bot=d.bot AND t.until_at>:now)
      AND NOT EXISTS(SELECT 1 FROM alert_delivery busy WHERE busy.bot=d.bot AND busy.state='sending')))
-   ORDER BY d.due,d.id LIMIT 1`, now.Add(-deliveryLifetime).UnixNano(), n, n).Scan(&d.ID, &d.Message.IncidentID, &d.Channel, &d.Message.Kind, &d.Message.Prober, &d.Message.Target, &created, &d.Attempt, &d.ClaimToken)
+   ORDER BY d.due,d.id LIMIT 1`, sql.Named("expires", now.Add(-deliveryLifetime).UnixNano()), sql.Named("now", n), sql.Named("cutoff", now.Add(-s.cfg.AlertPolicy.StaleAfter).UnixNano())).Scan(&d.ID, &d.Message.IncidentID, &d.Channel, &d.Message.Kind, &d.Message.Prober, &d.Message.Target, &created, &d.Attempt, &d.ClaimToken)
 		if err == sql.ErrNoRows {
 			return nil
 		}

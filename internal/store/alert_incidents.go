@@ -13,6 +13,7 @@ CREATE TABLE IF NOT EXISTS alert_incident (
  eligible INTEGER NOT NULL DEFAULT 1, retired INTEGER NOT NULL DEFAULT 0
 );
 CREATE UNIQUE INDEX IF NOT EXISTS alert_open_subject ON alert_incident(prober,target) WHERE closed=0;
+CREATE INDEX IF NOT EXISTS alert_subject_history ON alert_incident(prober,target,retired);
 CREATE TABLE IF NOT EXISTS alert_delivery (
  id INTEGER PRIMARY KEY AUTOINCREMENT, incident INTEGER NOT NULL, channel TEXT NOT NULL,
  destination TEXT NOT NULL, bot TEXT NOT NULL, period INTEGER NOT NULL,
@@ -27,21 +28,31 @@ CREATE TABLE IF NOT EXISTS alert_throttle(bot TEXT PRIMARY KEY,until_at INTEGER 
 
 // Each destination has a single durable cursor per incident. Moving that cursor
 // in the same transaction as the incident prevents duplicate queued reminders.
-type subjectEvidence struct{ prober, target, status string }
+type subjectEvidence struct {
+	prober, target, status string
+	open                   bool
+}
 
-const alertEvidence = `
- SELECT name,'',CASE WHEN last_seen < :cutoff THEN 'DOWN' ELSE 'UP' END FROM probers
- UNION ALL
- SELECT t.prober,t.name,CASE
+const targetHealth = `CASE
  WHEN NOT t.active THEN 'ARCHIVED'
- WHEN p.last_seen < :cutoff OR t.alert_windows IS NULL OR r.at IS NULL OR r.maintenance THEN 'HOLD'
- WHEN r.at < MAX(p.alert_floor,t.alert_min_at) THEN 'HOLD'
+ WHEN p.last_seen < :cutoff OR t.alert_windows IS NULL OR t.latest_maintenance IS NULL OR t.latest_maintenance THEN 'HOLD'
+ WHEN t.latest_at < MAX(p.alert_floor,t.alert_min_at) THEN 'HOLD'
  WHEN EXISTS(SELECT 1 FROM json_each(t.alert_windows) w
-   WHERE json_extract(w.value,'$[0]')<=:now AND json_extract(w.value,'$[1]')>MIN(:now,r.at)) THEN 'HOLD'
- ELSE t.state END
- FROM targets t JOIN probers p ON p.name=t.prober
- LEFT JOIN results r ON r.prober=t.prober AND r.target=t.name AND r.at=t.latest_at
- WHERE t.name<>''`
+   WHERE json_extract(w.value,'$[0]')<=:now AND json_extract(w.value,'$[1]')>MIN(:now,t.latest_at)) THEN 'HOLD'
+ ELSE t.state END`
+
+const proberEvidence = "SELECT name AS prober,'' AS target, CASE WHEN last_seen < :cutoff THEN 'DOWN' ELSE 'UP' END AS status FROM probers"
+const targetEvidence = "SELECT t.prober,t.name," + targetHealth + " FROM targets t JOIN probers p ON p.name=t.prober WHERE t.name<>''"
+
+// Discard stable subjects in the read query. An idle viewer must not update
+// SQLite (including its incident ID sequence) every second of a long outage.
+const changedEvidence = `
+ SELECT e.prober,e.target,e.status,i.id IS NOT NULL FROM evidence e
+ LEFT JOIN alert_incident i ON i.prober=e.prober AND i.target=e.target AND i.closed=0
+ WHERE (e.status='DOWN' AND (i.id IS NULL OR i.eligible=0))
+ OR (e.status='UP' AND i.id IS NOT NULL)
+ OR (e.status='ARCHIVED' AND EXISTS(SELECT 1 FROM alert_incident h WHERE h.prober=e.prober AND h.target=e.target AND h.retired=0))
+ OR (e.status NOT IN ('DOWN','UP','ARCHIVED') AND i.eligible=1)`
 
 func (s *sqliteStore) alertTx(ctx context.Context, fn func(*sql.Tx) error) error {
 	s.mu.Lock()
@@ -57,17 +68,29 @@ func (s *sqliteStore) alertTx(ctx context.Context, fn func(*sql.Tx) error) error
 	return tx.Commit()
 }
 func (s *sqliteStore) ReconcileAlerts(ctx context.Context, now time.Time) error {
-	return s.alertTx(ctx, func(tx *sql.Tx) error { return s.reconcileIncidents(ctx, tx, now) })
+	return s.alertTx(ctx, func(tx *sql.Tx) error { return s.reconcileIncidents(ctx, tx, now, "", true) })
 }
-func (s *sqliteStore) reconcileIncidents(ctx context.Context, tx *sql.Tx, now time.Time) error {
-	rows, err := tx.QueryContext(ctx, alertEvidence, sql.Named("cutoff", now.Add(-s.cfg.AlertPolicy.StaleAfter).UnixNano()), sql.Named("now", now.UnixNano()))
+func (s *sqliteStore) reconcileIncidents(ctx context.Context, tx *sql.Tx, now time.Time, prober string, includeTargets bool) error {
+	sources := proberEvidence
+	targets := targetEvidence
+	args := []any{sql.Named("cutoff", now.Add(-s.cfg.AlertPolicy.StaleAfter).UnixNano())}
+	if prober != "" {
+		sources += " WHERE name=:prober"
+		targets += " AND t.prober=:prober"
+		args = append(args, sql.Named("prober", prober))
+	}
+	if includeTargets {
+		sources += " UNION ALL " + targets
+		args = append(args, sql.Named("now", now.UnixNano()))
+	}
+	rows, err := tx.QueryContext(ctx, "WITH evidence AS ("+sources+") "+changedEvidence, args...)
 	if err != nil {
 		return err
 	}
 	var subjects []subjectEvidence
 	for rows.Next() {
 		var v subjectEvidence
-		if err := rows.Scan(&v.prober, &v.target, &v.status); err != nil {
+		if err := rows.Scan(&v.prober, &v.target, &v.status, &v.open); err != nil {
 			rows.Close()
 			return err
 		}
@@ -90,16 +113,12 @@ func (s *sqliteStore) reconcileIncidents(ctx context.Context, tx *sql.Tx, now ti
 func (s *sqliteStore) applyEvidence(ctx context.Context, tx *sql.Tx, v subjectEvidence, now int64) error {
 	switch v.status {
 	case "DOWN":
-		res, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO alert_incident(prober,target,opened) VALUES(?,?,?)`, v.prober, v.target, now)
-		if err != nil {
+		if v.open {
+			_, err := tx.ExecContext(ctx, `UPDATE alert_incident SET eligible=1 WHERE prober=? AND target=? AND closed=0`, v.prober, v.target)
 			return err
 		}
-		inserted, err := res.RowsAffected()
+		res, err := tx.ExecContext(ctx, `INSERT INTO alert_incident(prober,target,opened) VALUES(?,?,?)`, v.prober, v.target, now)
 		if err != nil {
-			return err
-		}
-		if inserted == 0 {
-			_, err := tx.ExecContext(ctx, `UPDATE alert_incident SET eligible=1 WHERE prober=? AND target=? AND closed=0 AND eligible=0`, v.prober, v.target)
 			return err
 		}
 		id, err := res.LastInsertId()
@@ -115,8 +134,11 @@ func (s *sqliteStore) applyEvidence(ctx context.Context, tx *sql.Tx, v subjectEv
 				return err
 			}
 		}
-	case "UP", "ARCHIVED":
-		_, err := tx.ExecContext(ctx, `UPDATE alert_incident SET closed=?,eligible=0,retired=? WHERE prober=? AND target=? AND closed=0`, now, v.status == "ARCHIVED", v.prober, v.target)
+	case "ARCHIVED":
+		_, err := tx.ExecContext(ctx, `UPDATE alert_incident SET closed=CASE WHEN closed=0 THEN ? ELSE closed END,eligible=0,retired=1 WHERE prober=? AND target=? AND retired=0`, now, v.prober, v.target)
+		return err
+	case "UP":
+		_, err := tx.ExecContext(ctx, `UPDATE alert_incident SET closed=?,eligible=0 WHERE prober=? AND target=? AND closed=0`, now, v.prober, v.target)
 		return err
 	default:
 		_, err := tx.ExecContext(ctx, `UPDATE alert_incident SET eligible=0 WHERE prober=? AND target=? AND closed=0 AND eligible=1`, v.prober, v.target)
