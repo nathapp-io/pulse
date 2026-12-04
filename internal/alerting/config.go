@@ -38,6 +38,17 @@ type Policy struct {
 	StaleAfter time.Duration
 }
 
+func (cfg Config) Policy(stale time.Duration) *Policy {
+	if len(cfg.Channels) == 0 {
+		return nil
+	}
+	p := &Policy{StaleAfter: stale}
+	for _, c := range cfg.Channels {
+		p.Routes = append(p.Routes, c.Route())
+	}
+	return p
+}
+
 type channelYAML struct {
 	Name     string
 	Provider string
