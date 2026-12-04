@@ -124,6 +124,7 @@ func migrateSQLite(db *sql.DB) error {
 		{"results", "maintenance", "INTEGER NOT NULL DEFAULT 0"},
 		{"probers", "declared", "INTEGER NOT NULL DEFAULT 0"},
 		{"targets", "alert_windows", "TEXT"},
+		{"targets", "alert_min_at", "INTEGER NOT NULL DEFAULT 0"},
 		{"probers", "alert_floor", "INTEGER NOT NULL DEFAULT 0"},
 		{"targets", "active", "INTEGER NOT NULL DEFAULT 1"},
 		{"targets", "latest_at", "INTEGER"},
@@ -313,7 +314,7 @@ func reconcileSQLite(ctx context.Context, tx *sql.Tx, b model.Batch) error {
 	if n == 0 {
 		return nil
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE targets SET active=0 WHERE prober=?`, b.Prober.Name); err != nil {
+	if _, err := tx.ExecContext(ctx, `UPDATE targets SET alert_min_at=CASE WHEN active=0 THEN MAX(alert_min_at,COALESCE(latest_at+1,0)) ELSE alert_min_at END,active=0 WHERE prober=?`, b.Prober.Name); err != nil {
 		return fmt.Errorf("reconcile active targets: %w", err)
 	}
 	for _, spec := range b.Targets {
@@ -331,7 +332,7 @@ func reconcileSQLite(ctx context.Context, tx *sql.Tx, b model.Batch) error {
 		}
 		if _, err := tx.ExecContext(ctx, `
 			INSERT INTO targets(prober, name, grp, typ, state, since,alert_windows) VALUES(?,?,?,?,'UNKNOWN',0,?)
-			ON CONFLICT(prober, name) DO UPDATE SET grp=excluded.grp, typ=excluded.typ, active=1,alert_windows=excluded.alert_windows`,
+			ON CONFLICT(prober, name) DO UPDATE SET grp=excluded.grp, typ=excluded.typ, active=1,alert_min_at=CASE WHEN targets.alert_windows IS NULL AND excluded.alert_windows IS NOT NULL THEN MAX(targets.alert_min_at,COALESCE(targets.latest_at+1,0)) ELSE targets.alert_min_at END,alert_windows=excluded.alert_windows`,
 			b.Prober.Name, spec.Name, spec.Group, spec.Type, schedule,
 		); err != nil {
 			return fmt.Errorf("upsert target %q: %w", spec.Name, err)
