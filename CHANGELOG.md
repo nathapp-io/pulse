@@ -2,8 +2,15 @@
 
 Notable changes, newest first. This project follows [semantic versioning](https://semver.org/).
 
-## Unreleased
+## 0.2.0 — 2026-12-05
 
+- The prober and viewer images ship a single executable and run as UID/GID 65532.
+  Compose and Helm default to read-only root filesystems, dropped capabilities and
+  blocked privilege escalation. Operators can attach the separate `debug` image
+  for on-demand DNS and HTTP diagnostics.
+- Releases publish all three images for Linux amd64 and arm64. Helm accepts
+  `viewer.image.digest` and `prober.image.digest` to pin the verified images.
+- Upgrade the viewer before the probers for maintenance-aware target notifications.
 - Optional SQLite-backed viewer alerts deliver outages, reminders and recoveries to multiple Telegram chats, with configurable silence periods, per-channel retries and maintenance-aware delivery.
 
 - Helm can deploy one half of pulse: `prober.enabled: false` for a viewer fed by remote
