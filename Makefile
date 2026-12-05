@@ -1,4 +1,4 @@
-.PHONY: build test race lint vet fmt tidy docker-prober docker-viewer clean
+.PHONY: build test race lint vet fmt tidy docker-prober docker-viewer docker-debug clean
 
 GO      ?= go
 BIN     := bin
@@ -28,10 +28,13 @@ tidy:
 
 # static, non-root, CGO-free (modernc.org/sqlite keeps CGO off)
 docker-prober:
-	docker buildx build --platform linux/amd64,linux/arm64 -f deploy/prober.Dockerfile -t pulse-prober:dev .
+	docker buildx build --platform linux/amd64,linux/arm64 --target production --build-arg ROLE=prober -t pulse-prober:dev .
 
 docker-viewer:
-	docker buildx build --platform linux/amd64,linux/arm64 -f deploy/viewer.Dockerfile -t pulse-viewer:dev .
+	docker buildx build --platform linux/amd64,linux/arm64 --target production --build-arg ROLE=viewer -t pulse-viewer:dev .
+
+docker-debug:
+	docker buildx build --platform linux/amd64,linux/arm64 --target debug -t pulse-debug:dev .
 
 clean:
 	rm -rf $(BIN)

@@ -5,7 +5,7 @@ probes HTTP(S)/TCP targets and pushes results to a **viewer**, which owns the hi
 serves the UI. The viewer never connects back to a prober.
 
 ```
- targets (https / http / tcp / icmp)
+ targets (https / http / tcp)
       ▲   ▲   ▲
       │   │   │  active probes, per-target interval + jitter
  ┌────┴───┴───┴──────────┐    POST /api/v1/ingest      ┌───────────────────────┐
@@ -30,8 +30,10 @@ serves the UI. The viewer never connects back to a prober.
   Summary counters, per-prober health, target cards with 1h/24h/7d uptime bars and
   p50/p95, and a latency chart per target from the history API. **28 KB gzipped** in
   total. Behind the same Basic auth as the API.
-- **Docker-first**: distroless non-root images, `compose.yaml` for a two-service stack,
-  and a Helm chart with NetworkPolicies that give the prober no inbound rule at all.
+- **Container security** — the production images run as UID/GID 65532 and ship only
+  the Pulse executable. Compose and Helm use a read-only root filesystem, drop all
+  capabilities and block privilege escalation. Operators can attach the separate
+  debug image to a running pod for DNS and HTTP diagnostics. [Runbook](docs/runbook.md#on-demand-kubernetes-debugging)
 
 Why push: probers sit inside LAN clusters behind NAT and need **zero inbound rules**;
 the viewer is the only thing exposed, so the attack surface and the trust boundary are
@@ -112,8 +114,9 @@ Decisions taken 2026-11-16:
 # two containers, e.g. on one host
 docker compose up -d --build
 
-# or Kubernetes
-helm upgrade --install pulse deploy/helm/pulse -n monitoring --create-namespace \
+# or Kubernetes in a dedicated namespace with Restricted admission
+kubectl apply -f deploy/kubernetes/pulse-namespace.yaml
+helm upgrade --install pulse deploy/helm/pulse -n pulse \
   --set viewer.auth.password='...' -f my-values.yaml
 ```
 
@@ -125,9 +128,10 @@ Sample values files in [`deploy/helm/examples/`](deploy/helm/examples/):
 | `values-viewer-only.yaml` | viewer only (`prober.enabled: false`), fed by remote probers through the ingress |
 | `values-prober-only.yaml` | prober only (`viewer.enabled: false`), pushing to `prober.viewerUrl` |
 
-CI publishes public multi-arch (`amd64`, `arm64`) images to
-`ghcr.io/nathapp-io/pulse/{viewer,prober}`, so there is nothing to build and no pull
-secret to create:
+Each release builds `ghcr.io/nathapp-io/pulse/{viewer,prober,debug}` for
+`linux/amd64` and `linux/arm64`. Helm and Compose deploy the two production
+roles. The publish job records each verified image digest for pinning.
+To run the published production images with Compose:
 
 ```sh
 cp .env.example .env      # edit the secrets

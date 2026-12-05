@@ -15,18 +15,32 @@ for it, something is wrong: nothing needs to reach a prober.
 
 ## 2. Deploy
 
+For a new installation, create the dedicated `pulse` namespace and install there:
+
 ```sh
-helm upgrade --install pulse deploy/helm/pulse -n monitoring --create-namespace \
+kubectl apply -f deploy/kubernetes/pulse-namespace.yaml
+helm upgrade --install pulse deploy/helm/pulse -n pulse -f my-values.yaml
+```
+
+The namespace manifest enables Restricted Pod Security Admission for new pods
+and ephemeral containers. Helm sets both production roles to UID/GID 65532,
+drops all capabilities, blocks privilege escalation, and makes the root filesystem
+read-only. Operators can override `podSecurityContext` and `securityContext` in
+their values, subject to the cluster's admission policy. The chart grants no RBAC
+permissions. The namespace is managed separately from the release.
+
+For an existing install, keep its namespace and check the admission policy with
+the cluster administrator. The remaining examples use `monitoring`:
+
+```sh
+helm upgrade --install pulse deploy/helm/pulse -n monitoring \
   -f my-values.yaml
 ```
 
-Images: CI publishes `ghcr.io/nathapp-io/pulse/viewer` and `.../prober` on every push
-to `main` (`latest`) and on every release tag, using the run's own `GITHUB_TOKEN` (the job
-declares `packages: write`) — no personal token and no repository secret is involved.
-
-The packages are **public**, so no pull secret is needed and the chart defaults work as-is.
-Verified anonymously: both manifests list `linux/amd64` and `linux/arm64`, and a compose
-stack started from these images reports its targets `UP`.
+CI builds the `prober`, `viewer`, and on-demand `debug` images under
+`ghcr.io/nathapp-io/pulse`. The read-only build job checks both architectures
+from each archive. On main and release tag pushes, a separate job publishes
+those archives and reports the immutable multi-platform references in the run summary.
 
 ```sh
 # confirms it is pullable without credentials, and shows both architectures
@@ -44,7 +58,11 @@ visibility. Flip it once (`gh auth refresh -s write:packages`, then
 or set the org's default package visibility to public for future packages.
 `imagePullSecrets` is only for private mirrors and air-gapped installs.
 
-Pin a version rather than tracking `latest` in production.
+For production, copy the two role-specific `sha256:…` values from the release
+summary into `prober.image.digest` and `viewer.image.digest`. Each digest takes
+precedence over the tag. Tag-based installs default to `Always` so a new pod
+rechecks the registry when it starts. Pinning a new digest changes the pod
+template and triggers a rollout.
 
 If an `images` job fails with `buildx failed with:` followed by a blob of HTML, that is a
 transient registry error from ghcr, not a build problem: re-run the failed job.
@@ -70,6 +88,32 @@ curl -u admin:"$PASS" https://pulse.example.com/api/v1/status | jq .summary
 
 `summary.probers_missing` must be 0. If it is 1, the viewer is up but no prober has
 ever pushed — check the prober's token and the viewer's `PULSE_EXPECTED_PROBERS`.
+
+### On-demand Kubernetes debugging
+
+Helm runs the viewer and prober without shell tools or a Kubernetes service-account token. For DNS,
+TLS or HTTP diagnostics, an authorized operator can attach an ephemeral container
+to the affected pod. Use a published debug image tag from the same release.
+The session shares the pod network and its NetworkPolicies. The command leaves
+application credentials and the SQLite volume out of the debug container.
+
+```sh
+kubectl -n monitoring get pods -l app.kubernetes.io/instance=pulse
+# Set POD to the affected pod name and PULSE_TAG to a release that includes debug.
+kubectl -n monitoring debug "pod/${POD:?set POD}" -it --profile=restricted \
+  --image="ghcr.io/nathapp-io/pulse/debug:${PULSE_TAG:?set PULSE_TAG}" -- /bin/sh
+
+# Inside a viewer pod (use port 8081 for a prober)
+curl -fsS http://127.0.0.1:8080/healthz
+dig +short pulse-pulse-viewer.monitoring.svc.cluster.local
+exit
+```
+
+Exit ends the shell. Kubernetes keeps the terminated debug container in the pod
+record until the pod is replaced. Grant access to `pods/ephemeralcontainers`
+only to trusted operators. The debug profile applies to this command. Cluster
+admission policy controls which other specifications an operator may submit.
+[Kubernetes debugging guide](https://kubernetes.io/docs/tasks/debug/debug-application/debug-running-pod/#debugging-with-an-ephemeral-debug-container)
 
 ## 3. Reading the state
 
@@ -204,7 +248,6 @@ Raw rows are ~100–150 B. At 100 targets and a 30 s interval: **~30–40 MB/day
 default `retention.raw: 168h` (7d) is ~250 MB; rollups are negligible.
 
 ```sh
-kubectl -n monitoring exec deploy/pulse-pulse-viewer -- ls -l /var/lib/pulse   # no shell in the image: use a debug pod instead
 kubectl -n monitoring get pvc pulse-pulse-viewer
 ```
 
