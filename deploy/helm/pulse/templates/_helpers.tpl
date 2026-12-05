@@ -29,12 +29,15 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- end -}}
 {{- end -}}
 
-{{- define "pulse.viewerImage" -}}
-{{- printf "%s:%s" .Values.viewer.image.repository (default .Chart.AppVersion .Values.viewer.image.tag) -}}
+{{- define "pulse.image" -}}
+{{- if .image.digest -}}
+{{- if not (regexMatch "^sha256:[0-9a-f]{64}$" .image.digest) -}}
+{{- fail "image.digest must be a sha256 digest with 64 lowercase hex digits" -}}
 {{- end -}}
-
-{{- define "pulse.proberImage" -}}
-{{- printf "%s:%s" .Values.prober.image.repository (default .Chart.AppVersion .Values.prober.image.tag) -}}
+{{- printf "%s@%s" .image.repository .image.digest -}}
+{{- else -}}
+{{- printf "%s:%s" .image.repository (default .appVersion .image.tag) -}}
+{{- end -}}
 {{- end -}}
 
 {{- define "pulse.viewerServiceName" -}}

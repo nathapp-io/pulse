@@ -40,7 +40,7 @@ spec:
         {{- toYaml .Values.podSecurityContext | nindent 8 }}
       containers:
         - name: prober
-          image: {{ include "pulse.proberImage" . }}
+          image: {{ include "pulse.image" (dict "image" .Values.prober.image "appVersion" .Chart.AppVersion) | quote }}
           imagePullPolicy: {{ .Values.prober.image.pullPolicy }}
           securityContext:
             {{- toYaml .Values.securityContext | nindent 12 }}
