@@ -6,8 +6,15 @@
 #   open http://localhost:8080/   (HTTP Basic auth with PULSE_AUTH_USER/PASSWORD)
 name: pulse
 
+x-runtime: &runtime
+  user: "65532:65532"
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+
 services:
   viewer:
+    <<: *runtime
     build:
       context: .
       args:
@@ -29,10 +36,11 @@ services:
       PULSE_STALE_AFTER: 60s
     volumes:
       - pulse-data:/var/lib/pulse
-    # No compose healthcheck: the image is distroless, so there is no shell or
+    # No compose healthcheck: the image is built from scratch, so there is no shell or
     # curl in it. Point an orchestrator probe at GET /healthz instead.
 
   prober:
+    <<: *runtime
     build:
       context: .
       args:

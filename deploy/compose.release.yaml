@@ -10,12 +10,16 @@
 # Building from source instead: `docker compose up -d --build` in the repo root.
 name: pulse
 
-x-pull: &pull
+x-runtime: &runtime
   pull_policy: always
+  user: "65532:65532"
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
 
 services:
   viewer:
-    <<: *pull
+    <<: *runtime
     image: ghcr.io/nathapp-io/pulse/viewer:${PULSE_TAG:-latest}
     restart: unless-stopped
     ports:
@@ -32,7 +36,7 @@ services:
       - pulse-data:/var/lib/pulse
 
   prober:
-    <<: *pull
+    <<: *runtime
     image: ghcr.io/nathapp-io/pulse/prober:${PULSE_TAG:-latest}
     restart: unless-stopped
     depends_on:
