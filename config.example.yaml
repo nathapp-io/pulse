@@ -69,14 +69,6 @@ probes:
     type: tcp
     address: redis.data.svc.cluster.local:6379
 
-  # ---------------------------------------------------------------- ICMP (opt-in)
-  # Requires CAP_NET_RAW / container `cap_add: [NET_RAW]`.
-  # - name: gateway-edge
-  #   group: network
-  #   type: icmp
-  #   address: 203.0.113.10
-  #   interval: 60s
-
   # ---------------------------------------------------------------- maintenance window
   # - name: legacy-api
   #   group: legacy

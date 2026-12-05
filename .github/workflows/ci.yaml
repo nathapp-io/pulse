@@ -73,6 +73,9 @@ jobs:
       - name: lint
         run: helm lint deploy/helm/pulse
 
+      - name: production security settings (Helm and Compose)
+        run: python3 deploy/tests/security.py
+
       - name: render (defaults and ingress)
         run: |
           helm template pulse deploy/helm/pulse > /dev/null
@@ -131,29 +134,25 @@ jobs:
           done
 
   images:
-    needs: test
+    needs: [test, helm]
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      packages: write
     strategy:
       fail-fast: false
       matrix:
-        role: [viewer, prober]
+        include:
+          - {role: viewer, target: production}
+          - {role: prober, target: production}
+          - {role: debug, target: debug}
     steps:
       - uses: actions/checkout@v4
-
-      - uses: docker/setup-qemu-action@v3
-
-      - uses: docker/setup-buildx-action@v3
-
-      - name: log in to ghcr
-        if: github.event_name != 'pull_request'
-        uses: docker/login-action@v3
         with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
+          persist-credentials: false
+
+      - uses: docker/setup-docker-action@v5
+        with:
+          daemon-config: '{"features":{"containerd-snapshotter":true}}'
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
 
       - id: meta
         uses: docker/metadata-action@v5
@@ -166,18 +165,111 @@ jobs:
             type=sha,format=short
             type=raw,value=latest,enable={{is_default_branch}}
 
-      - uses: docker/build-push-action@v6
+      - name: build multi-platform archive
+        id: build
+        uses: docker/build-push-action@v6
         with:
           context: .
-          # Both architectures are built on every run; only publishing needs
-          # credentials, so a pull request still proves the build works.
           platforms: linux/amd64,linux/arm64
+          target: ${{ matrix.target }}
           build-args: |
             ROLE=${{ matrix.role }}
-            # A tag build stamps 0.1.0; a branch build stamps its name/sha.
             VERSION=${{ steps.meta.outputs.version }}
-          push: ${{ github.event_name != 'pull_request' }}
-          tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+          tags: pulse-check:local
+          outputs: type=oci,dest=${{ runner.temp }}/pulse.tar
           cache-from: type=gha,scope=${{ matrix.role }}
           cache-to: type=gha,mode=max,scope=${{ matrix.role }}
+
+      - name: verify both variants from the release archive
+        env:
+          ROLE: ${{ matrix.role }}
+        run: |
+          docker load -i "$RUNNER_TEMP/pulse.tar"
+          for arch in amd64 arm64; do
+            platform="linux/$arch"
+            run=(docker run --rm --platform "$platform" --read-only --cap-drop ALL --security-opt no-new-privileges:true)
+            if [[ "$ROLE" == debug ]]; then
+              # Expand id inside the debug container.
+              # shellcheck disable=SC2016
+              "${run[@]}" pulse-check:local sh -ec 'test "$(id -u):$(id -g)" = 65532:65532; curl --version; dig -v'
+            else
+              python3 deploy/tests/image.py pulse-check:local "$platform"
+              if [[ "$ROLE" == prober ]]; then
+                "${run[@]}" -v "$PWD/deploy/prober.compose.yaml:/etc/pulse/config.yaml:ro" \
+                  pulse-check:local --config /etc/pulse/config.yaml --check
+              else
+                viewer=$("${run[@]}" -d -p 127.0.0.1::8080 -v /var/lib/pulse \
+                  -e PULSE_STORE=sqlite -e PULSE_DB=/var/lib/pulse/pulse.db \
+                  -e PULSE_AUTH_USER=test -e PULSE_AUTH_PASSWORD=test -e PULSE_INGEST_TOKEN=test pulse-check:local)
+                trap 'docker rm -fv "$viewer" >/dev/null' EXIT
+                address=$(docker port "$viewer" 8080/tcp)
+                curl -fsS --max-time 2 --retry 10 --retry-delay 1 --retry-all-errors "http://$address/healthz"
+                docker stop "$viewer" >/dev/null
+                trap - EXIT
+              fi
+            fi
+          done
+
+      - name: record verified digest and release tags
+        if: github.event_name == 'push'
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+          TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          printf '%s\n' "$DIGEST" > "$RUNNER_TEMP/digest.txt"
+          printf '%s\n' "$TAGS" > "$RUNNER_TEMP/tags.txt"
+
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'push'
+        with:
+          name: verified-${{ matrix.role }}
+          path: |
+            ${{ runner.temp }}/pulse.tar
+            ${{ runner.temp }}/digest.txt
+            ${{ runner.temp }}/tags.txt
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: error
+
+  publish:
+    if: github.event_name == 'push'
+    needs: images
+    runs-on: ubuntu-latest
+    permissions:
+      packages: write
+    strategy:
+      matrix:
+        role: [prober, viewer, debug]
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: verified-${{ matrix.role }}
+
+      - name: install skopeo if needed
+        run: |
+          if ! command -v skopeo >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y skopeo
+          fi
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: publish verified archive and report immutable reference
+        env:
+          REPOSITORY: ghcr.io/${{ github.repository }}/${{ matrix.role }}
+        run: |
+          expected=$(cat digest.txt)
+          actual="sha256:$(skopeo inspect --raw oci-archive:pulse.tar | sha256sum | cut -d' ' -f1)"
+          test "$actual" = "$expected"
+          while IFS= read -r tag; do
+            [[ "$tag" == "${REPOSITORY,,}:"* ]]
+            skopeo copy --all --preserve-digests --retry-times 3 --digestfile published.txt \
+              oci-archive:pulse.tar "docker://$tag"
+            test "$(cat published.txt)" = "$expected"
+          done < tags.txt
+          printf '%s@%s\n' "${REPOSITORY,,}" "$expected" >> "$GITHUB_STEP_SUMMARY"
