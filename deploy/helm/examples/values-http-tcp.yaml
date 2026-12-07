@@ -14,7 +14,7 @@
 
 viewer:
   image:
-    tag: "0.2.0"          # pin a release in production instead of `latest`
+    tag: "0.2.1"          # pin a release in production instead of `latest`
   auth:
     user: admin
   persistence:
@@ -23,7 +23,7 @@ viewer:
 
 prober:
   image:
-    tag: "0.2.0"
+    tag: "0.2.1"
   name: prober-cluster     # also becomes the default expected prober
   labels:
     region: dc-1
