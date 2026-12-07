@@ -177,7 +177,13 @@
       ],
       axes: [
         { stroke: "#8b949e", grid: { stroke: "#21262d" }, ticks: { stroke: "#21262d" } },
-        { stroke: "#8b949e", grid: { stroke: "#21262d" }, ticks: { stroke: "#21262d" }, size: 44 },
+        {
+          label: "Latency (ms)",
+          stroke: "#8b949e",
+          grid: { stroke: "#21262d" },
+          ticks: { stroke: "#21262d" },
+          size: 44,
+        },
       ],
     }, [xs, ys], host);
   }
