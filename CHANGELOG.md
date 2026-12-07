@@ -2,6 +2,10 @@
 
 Notable changes, newest first. This project follows [semantic versioning](https://semver.org/).
 
+## 0.2.1 — 2026-12-07
+
+- Target history charts label the vertical axis “Latency (ms)”.
+
 ## 0.2.0 — 2026-12-05
 
 - The prober and viewer images ship a single executable and run as UID/GID 65532.
