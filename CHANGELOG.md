@@ -2,6 +2,11 @@
 
 Notable changes, newest first. This project follows [semantic versioning](https://semver.org/).
 
+## Unreleased
+
+- The prober removes obsolete Prometheus series when a configuration reload
+  removes a target or changes its name, group or probe type.
+
 ## 0.2.1 — 2026-12-07
 
 - Target history charts label the vertical axis “Latency (ms)”.

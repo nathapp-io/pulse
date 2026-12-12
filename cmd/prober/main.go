@@ -200,7 +200,7 @@ func main() {
 		}
 	}()
 
-	go reloadOnHUP(*configPath, cfg, logger, runner, ctx, &mu, &current, &currentHash, handle)
+	go reloadOnHUP(*configPath, cfg, logger, runner, ctx, &mu, &current, &currentHash, handle, m)
 
 	<-ctx.Done()
 	logger.Info("shutting down")
@@ -230,6 +230,7 @@ func reloadOnHUP(
 	current *map[string]*targetRuntime,
 	currentHash *string,
 	handle schedule.Handler,
+	m *metrics.Metrics,
 ) {
 	hup := make(chan os.Signal, 1)
 	signal.Notify(hup, syscall.SIGHUP)
@@ -257,12 +258,23 @@ func reloadOnHUP(
 			}
 
 			runner.Stop()
+			pruneTargetMetrics(m, previous, newTargets)
 			mu.Lock()
 			*current = newTargets
 			*currentHash = newCfg.SourceHash
 			mu.Unlock()
 			runner.Start(ctx, toSchedule(newTargets), handle)
 			logger.Info("configuration reloaded", "targets", len(newTargets))
+		}
+	}
+}
+
+// Run after Stop so an old worker cannot recreate the deleted series.
+func pruneTargetMetrics(m *metrics.Metrics, previous, next map[string]*targetRuntime) {
+	for name, old := range previous {
+		current := next[name]
+		if current == nil || current.cfg.Group != old.cfg.Group || current.cfg.Type != old.cfg.Type {
+			m.DeleteTarget(name)
 		}
 	}
 }
