@@ -1,11 +1,13 @@
 package main
 
 import (
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 
 	"pulse/internal/config"
+	"pulse/internal/metrics"
 	"pulse/internal/probe"
 	"pulse/internal/state"
 )
@@ -179,5 +181,46 @@ func TestPrepareReloadRejectsMixedEdits(t *testing.T) {
 	replacement, err = prepareReload(startup, next, current)
 	if err != nil || replacement["b"] == nil || replacement["a"] != nil {
 		t.Fatalf("target-only reload failed: %v", err)
+	}
+}
+
+func TestReloadPrunesObsoleteMetrics(t *testing.T) {
+	m := metrics.New()
+	previous := make(map[string]*targetRuntime)
+	for _, name := range []string{"removed", "regrouped", "retyped", "kept"} {
+		previous[name] = &targetRuntime{cfg: config.Probe{Name: name, Group: "old", Type: "http"}}
+		r := probe.Result{Target: name, Group: "old", Type: "http", OK: true, At: time.Now(), TLSExpiry: time.Now(), PhaseMS: map[probe.Phase]int64{"total": 10, "dns": 1}}
+		m.Observe(r)
+		r.OK = false
+		r.ErrorClass = probe.ClassError
+		m.Observe(r)
+		m.SetUptime(name, "old", "1h", 0.5)
+		m.SetUptime(name, "old", "24h", 0.8)
+	}
+	next := map[string]*targetRuntime{
+		"regrouped": {cfg: config.Probe{Name: "regrouped", Group: "new", Type: "http"}},
+		"retyped":   {cfg: config.Probe{Name: "retyped", Group: "old", Type: "tcp"}},
+		"kept":      previous["kept"],
+	}
+	pruneTargetMetrics(m, previous, next)
+	w := httptest.NewRecorder()
+	m.Handler().ServeHTTP(w, httptest.NewRequest("GET", "/metrics", nil))
+	if w.Code != 200 {
+		t.Fatal(w.Code)
+	}
+	kept := 0
+	for _, line := range strings.Split(w.Body.String(), "\n") {
+		if !strings.HasPrefix(line, "probe_") {
+			continue
+		}
+		if !strings.Contains(line, `target="kept"`) {
+			t.Errorf("stale series: %s", line)
+			continue
+		}
+		kept++
+	}
+	// Five single series, two phases and two uptime windows.
+	if kept != 9 {
+		t.Errorf("kept %d series, want 9", kept)
 	}
 }

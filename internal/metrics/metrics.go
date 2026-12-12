@@ -102,6 +102,19 @@ func New() *Metrics {
 	return m
 }
 
+// DeleteTarget removes all series for a name, including every phase, error
+// class and uptime window. Target names are unique within a prober.
+func (m *Metrics) DeleteTarget(name string) {
+	labels := prometheus.Labels{"target": name}
+	m.success.DeletePartialMatch(labels)
+	m.duration.DeletePartialMatch(labels)
+	m.statusCode.DeletePartialMatch(labels)
+	m.tlsExpiry.DeletePartialMatch(labels)
+	m.lastSuccess.DeletePartialMatch(labels)
+	m.errorTotal.DeletePartialMatch(labels)
+	m.uptimeRatio.DeletePartialMatch(labels)
+}
+
 // Observe records one probe result.
 func (m *Metrics) Observe(r probe.Result) {
 	labels := prometheus.Labels{"target": r.Target, "group": r.Group, "type": r.Type}

@@ -20,7 +20,7 @@ viewer:
 
 prober:
   image:
-    tag: "0.2.1"
+    tag: "0.2.2"
   name: prober-edge        # must match the remote viewer's token binding
   labels:
     region: edge-1
