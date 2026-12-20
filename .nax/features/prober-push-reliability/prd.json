@@ -3,7 +3,7 @@
   "feature": "prober-push-reliability",
   "branchName": "feat/prober-push-reliability",
   "createdAt": "2026-12-20T10:03:53.695Z",
-  "updatedAt": "2026-12-20T12:00:49.118Z",
+  "updatedAt": "2026-12-20T12:23:07.595Z",
   "userStories": [
     {
       "id": "US-001",
@@ -374,14 +374,17 @@
       "dependencies": [
         "US-006"
       ],
-      "status": "pending",
-      "passes": false,
+      "status": "passed",
+      "passes": true,
       "attempts": 0,
       "escalations": [],
       "routing": {
         "complexity": "expert",
         "testStrategy": "three-session-tdd",
-        "reasoning": "High-risk shutdown ordering across goroutines (reload, producers, push run loop, drain) where a missed barrier races or drops results; needs deterministic barrier tests and strict isolation."
+        "reasoning": "High-risk shutdown ordering across goroutines (reload, producers, push run loop, drain) where a missed barrier races or drops results; needs deterministic barrier tests and strict isolation.",
+        "initialComplexity": "expert",
+        "modelTier": "powerful",
+        "initialModelTier": "powerful"
       },
       "contextFiles": [
         "cmd/prober/shutdown.go",
@@ -398,6 +401,7 @@
       "priorErrors": [],
       "priorFailures": [],
       "storyPoints": 1,
+      "storyGitRef": "3475051666a9cdc78a50907ba74f3a78bfedc0dd",
       "outOfScope": [
         "No change to the reload gate, budget computation, producer join or metrics-server stop (US-006).",
         "No change to the push client's delivery, splitting or retry internals (US-002 to US-004).",
