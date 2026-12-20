@@ -58,6 +58,30 @@ type Result struct {
 	Maintenance bool `json:"maintenance,omitempty"`
 }
 
+// ResultKey is the viewer's idempotency key: (target, at) in nanoseconds.
+type ResultKey struct {
+	Target string
+	At     int64
+}
+
+// Key returns the identity the viewer deduplicates on and rejects intra-batch
+// duplicates on.
+func (r Result) Key() ResultKey {
+	return ResultKey{Target: r.Target, At: r.At.UnixNano()}
+}
+
+// Validate reports the rules a single result must satisfy to be storable.
+func (r Result) Validate() error {
+	var errs []error
+	if strings.TrimSpace(r.Target) == "" {
+		errs = append(errs, errors.New("target is required"))
+	}
+	if r.At.IsZero() {
+		errs = append(errs, errors.New("at is required"))
+	}
+	return errors.Join(errs...)
+}
+
 // Batch is one push from a prober: the full target list plus new results.
 type Batch struct {
 	Prober     ProberInfo `json:"prober"`
@@ -100,16 +124,17 @@ func (b Batch) Validate() error {
 			}
 		}
 	}
-	seen := make(map[string]struct{}, len(b.Results))
+	seen := make(map[ResultKey]struct{}, len(b.Results))
 	for i, r := range b.Results {
-		if strings.TrimSpace(r.Target) == "" {
-			errs = append(errs, fmt.Errorf("results[%d]: target is required", i))
+		if err := r.Validate(); err != nil {
+			if strings.TrimSpace(r.Target) == "" {
+				errs = append(errs, fmt.Errorf("results[%d]: %w", i, err))
+			} else {
+				errs = append(errs, fmt.Errorf("results[%d] (%s): %w", i, r.Target, err))
+			}
 			continue
 		}
-		if r.At.IsZero() {
-			errs = append(errs, fmt.Errorf("results[%d] (%s): at is required", i, r.Target))
-		}
-		key := r.Target + "\x00" + fmt.Sprint(r.At.UnixNano())
+		key := r.Key()
 		if _, dup := seen[key]; dup {
 			errs = append(errs, fmt.Errorf("results[%d] (%s): duplicate (target, at) in the batch", i, r.Target))
 		}
