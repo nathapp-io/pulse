@@ -104,7 +104,7 @@ func openSQLite(cfg Config) (*sqliteStore, error) {
 	}
 	s := &sqliteStore{cfg: cfg, db: db}
 	if err := s.configureRoutes(context.Background()); err != nil {
-		db.Close()
+		_ = db.Close()
 		return nil, err
 	}
 	return s, nil

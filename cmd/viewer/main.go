@@ -72,7 +72,7 @@ func main() {
 		logger.Error("cannot listen", "error", err)
 		os.Exit(1)
 	}
-	defer listener.Close()
+	defer func() { _ = listener.Close() }()
 	st, err := store.Open(storeCfg)
 	if err != nil {
 		logger.Error("cannot open store", "error", err)

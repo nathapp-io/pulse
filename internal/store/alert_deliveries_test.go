@@ -35,13 +35,15 @@ func TestDeliveryIndependentCooldownAndRecovery(t *testing.T) {
 	finish(t, s, a, alerting.Outcome{Class: alerting.Accepted}, now)
 	b := claim(t, s, now)
 	finish(t, s, b, alerting.Outcome{Class: alerting.Retryable, RetryAfter: 2 * time.Minute}, now)
-	s.Close()
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
 	opened, err := Open(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
 	s = opened.(*sqliteStore)
-	defer s.Close()
+	defer func() { _ = s.Close() }()
 	if d := claim(t, s, now.Add(time.Minute)); d != nil {
 		t.Fatal(d)
 	}

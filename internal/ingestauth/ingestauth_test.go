@@ -211,7 +211,7 @@ func TestParseTokensReportsLineNumbers(t *testing.T) {
 	if err == nil {
 		t.Fatal("parseTokens accepted a malformed line")
 	}
-	var want string = "line 3"
+	want := "line 3"
 	if !errors.Is(err, err) || !contains(err.Error(), want) {
 		t.Fatalf("error %q does not name the offending line", err)
 	}

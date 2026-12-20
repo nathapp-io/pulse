@@ -16,7 +16,7 @@ func alertFixture(t *testing.T) (*sqliteStore, Config, time.Time) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { s.Close() })
+	t.Cleanup(func() { _ = s.Close() })
 	return s.(*sqliteStore), cfg, time.Now().UTC().Truncate(time.Second)
 }
 func evidence(now time.Time, state string) model.Batch {
@@ -39,11 +39,15 @@ func TestAlertIncidentReplayAndRollback(t *testing.T) {
 		t.Fatal("expected rollback")
 	}
 	var n int
-	s.db.QueryRow("select count(*) from results").Scan(&n)
+	if err := s.db.QueryRow("select count(*) from results").Scan(&n); err != nil {
+		t.Fatal(err)
+	}
 	if n != 0 {
 		t.Fatal("partial commit")
 	}
-	s.db.Exec("drop trigger refuse")
+	if _, err := s.db.Exec("drop trigger refuse"); err != nil {
+		t.Fatal(err)
+	}
 	ingestAlert(t, s, b, now)
 	ingestAlert(t, s, b, now)
 	if err := s.db.QueryRow("select count(*) from alert_delivery").Scan(&n); err != nil || n != 2 {

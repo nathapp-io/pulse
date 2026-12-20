@@ -115,7 +115,7 @@ func (h *HTTP) Probe(ctx context.Context) Result {
 		}
 		return fail(res, start, Classify(err, phase), err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	body, readErr := io.ReadAll(io.LimitReader(resp.Body, p.MaxBodyBytes+1))
 
