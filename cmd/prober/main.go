@@ -71,8 +71,10 @@ func main() {
 		os.Exit(1)
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
+	ctx, cancelRun := context.WithCancel(context.Background())
+	defer cancelRun()
+	signalCtx, stopSignals := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stopSignals()
 
 	var (
 		mu          sync.RWMutex
@@ -200,26 +202,23 @@ func main() {
 		)
 		if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			logger.Error("metrics server failed", "error", err)
-			stop()
+			stopSignals()
 		}
 	}()
 
-	go reloadOnHUP(*configPath, cfg, logger, runner, ctx, &mu, &current, &currentHash, handle, m)
+	gate := &reloadGate{}
+	go reloadOnHUP(*configPath, cfg, logger, runner, gate, ctx, &mu, &current, &currentHash, handle, m)
 
-	<-ctx.Done()
+	<-signalCtx.Done()
 	logger.Info("shutting down")
 
-	runner.Stop()
-
-	// The run context is already cancelled: wait for the final flush so results
-	// the viewer never saw are not thrown away on a clean shutdown.
-	if pushDone != nil {
-		<-pushDone
-	}
-
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	_ = server.Shutdown(shutdownCtx)
+	// One absolute deadline at shutdown request: no later phase gets a fresh one.
+	deadline := time.Now().Add(shutdownBudget(pusher))
+	shutdown(shutdownDeps{
+		deadline: deadline, pusher: pusher, pushDone: pushDone,
+		cancelRun: cancelRun, runner: runner, server: server,
+		gate: gate, logger: logger,
+	})
 }
 
 // reloadOnHUP applies a new configuration only if it is valid; a rejected file
@@ -229,6 +228,7 @@ func reloadOnHUP(
 	startup *config.File,
 	logger *slog.Logger,
 	runner *schedule.Runner,
+	gate *reloadGate,
 	ctx context.Context,
 	mu *sync.RWMutex,
 	current *map[string]*targetRuntime,
@@ -245,34 +245,42 @@ func reloadOnHUP(
 		case <-ctx.Done():
 			return
 		case <-hup:
-			newCfg, err := config.Load(path)
-			if err != nil {
-				logger.Error("reload rejected, keeping the running configuration", "error", err)
-				continue
+			// The gate serializes this reload with shutdown: once it is closed
+			// no reload may touch the runner, so this loop is done.
+			if !gate.begin() {
+				return
 			}
+			func() {
+				defer gate.end()
+				newCfg, err := config.Load(path)
+				if err != nil {
+					logger.Error("reload rejected, keeping the running configuration", "error", err)
+					return
+				}
 
-			mu.RLock()
-			previous := *current
-			mu.RUnlock()
+				mu.RLock()
+				previous := *current
+				mu.RUnlock()
 
-			newTargets, err := prepareReload(startup, newCfg, previous)
-			if err != nil {
-				logger.Error("reload rejected, keeping the running configuration", "error", err)
-				continue
-			}
+				newTargets, err := prepareReload(startup, newCfg, previous)
+				if err != nil {
+					logger.Error("reload rejected, keeping the running configuration", "error", err)
+					return
+				}
 
-			runner.Stop()
-			pruneTargetMetrics(m, previous, newTargets)
-			mu.Lock()
-			*current = newTargets
-			*currentHash = newCfg.SourceHash
-			mu.Unlock()
-			if err := runner.Start(ctx, toSchedule(newTargets), handle); err != nil {
-				// Sealed for shutdown: the reload must not resurrect workers.
-				logger.Error("configuration reloaded but no workers started", "error", err)
-				continue
-			}
-			logger.Info("configuration reloaded", "targets", len(newTargets))
+				runner.Stop()
+				pruneTargetMetrics(m, previous, newTargets)
+				mu.Lock()
+				*current = newTargets
+				*currentHash = newCfg.SourceHash
+				mu.Unlock()
+				if err := runner.Start(ctx, toSchedule(newTargets), handle); err != nil {
+					// Sealed for shutdown: the reload must not resurrect workers.
+					logger.Error("configuration reloaded but no workers started", "error", err)
+					return
+				}
+				logger.Info("configuration reloaded", "targets", len(newTargets))
+			}()
 		}
 	}
 }
