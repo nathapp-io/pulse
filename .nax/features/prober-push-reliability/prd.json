@@ -3,7 +3,7 @@
   "feature": "prober-push-reliability",
   "branchName": "feat/prober-push-reliability",
   "createdAt": "2026-12-20T10:03:53.695Z",
-  "updatedAt": "2026-12-20T11:44:14.399Z",
+  "updatedAt": "2026-12-20T12:00:49.118Z",
   "userStories": [
     {
       "id": "US-001",
@@ -312,14 +312,17 @@
         "US-004",
         "US-005"
       ],
-      "status": "pending",
-      "passes": false,
+      "status": "passed",
+      "passes": true,
       "attempts": 0,
       "escalations": [],
       "routing": {
         "complexity": "complex",
         "testStrategy": "three-session-tdd-lite",
-        "reasoning": "Cross-package orchestration of a single absolute deadline across reload gate, runner join and HTTP server stop, with a new report type and deterministic barriers."
+        "reasoning": "Cross-package orchestration of a single absolute deadline across reload gate, runner join and HTTP server stop, with a new report type and deterministic barriers.",
+        "initialComplexity": "complex",
+        "modelTier": "balanced",
+        "initialModelTier": "balanced"
       },
       "contextFiles": [
         "cmd/prober/main.go",
@@ -339,6 +342,7 @@
       "priorErrors": [],
       "priorFailures": [],
       "storyPoints": 1,
+      "storyGitRef": "e0aae98546a5c07ecc7145d68de70f7bbdefaaca",
       "outOfScope": [
         "The final drain step and normal-push quiescence (US-007).",
         "No change to config reload validation, target building, or probe scheduling."
