@@ -3,7 +3,7 @@
   "feature": "prober-push-reliability",
   "branchName": "feat/prober-push-reliability",
   "createdAt": "2026-12-20T10:03:53.695Z",
-  "updatedAt": "2026-12-20T10:03:53.695Z",
+  "updatedAt": "2026-12-20T10:12:31.481Z",
   "userStories": [
     {
       "id": "US-001",
@@ -26,14 +26,17 @@
         "validation"
       ],
       "dependencies": [],
-      "status": "pending",
-      "passes": false,
+      "status": "passed",
+      "passes": true,
       "attempts": 0,
       "escalations": [],
       "routing": {
         "complexity": "medium",
         "testStrategy": "tdd-simple",
-        "reasoning": "Single-file additive refactor of shared validation in internal/model with two call sites that already reject batches; no concurrency or new dependency."
+        "reasoning": "Single-file additive refactor of shared validation in internal/model with two call sites that already reject batches; no concurrency or new dependency.",
+        "initialComplexity": "medium",
+        "modelTier": "fast",
+        "initialModelTier": "fast"
       },
       "contextFiles": [
         "internal/model/model.go",
@@ -45,10 +48,14 @@
         "When `Result.Validate()` is called on a result with a whitespace-only target, then it returns an error containing `target is required`.",
         "When `Batch.Validate()` is called on a batch where the same result index violates both per-result rules, then the returned error contains both `target is required` and `at is required`."
       ],
+      "workdirSource": "defaulted",
+      "priorErrors": [],
+      "priorFailures": [],
+      "storyPoints": 1,
+      "storyGitRef": "b86f1dbcf5d5645ab2ce3f0e31f6ffcb4a5ef346",
       "outOfScope": [
         "No change to the wire format, `Batch` fields, viewer ingest flow, or store persistence."
-      ],
-      "workdirSource": "defaulted"
+      ]
     },
     {
       "id": "US-002",
@@ -95,11 +102,14 @@
         "When a result has a zero `At` timestamp, then it is discarded as invalid and later valid entries in the same snapshot are still delivered.",
         "When `Config.Logger` is nil, then push diagnostics are emitted through `slog.Default()` without panicking."
       ],
+      "workdirSource": "defaulted",
+      "priorErrors": [],
+      "priorFailures": [],
+      "storyPoints": 1,
       "outOfScope": [
         "No batch splitting, request grouping, or duplicate-key handling (covered by US-003).",
         "No change to drain/retry timing or shutdown budget (covered by US-004)."
-      ],
-      "workdirSource": "defaulted"
+      ]
     },
     {
       "id": "US-003",
@@ -151,11 +161,14 @@
         "When the queue only needed a heartbeat (no queued results, inventory available), then `flush` still sends one request with `InventoryRevision > 0` and zero results.",
         "When a 400 arrives for a group, then `windowSupport` stays false for all later groups and requests in the same client."
       ],
+      "workdirSource": "defaulted",
+      "priorErrors": [],
+      "priorFailures": [],
+      "storyPoints": 1,
       "outOfScope": [
         "No change to the invalid-sample classification or `pulse_push_invalid_total` (US-002).",
         "No change to retry delays, drain deadline, or shutdown ordering (US-004/US-006/US-007)."
-      ],
-      "workdirSource": "defaulted"
+      ]
     },
     {
       "id": "US-004",
@@ -202,11 +215,14 @@
         "When `Drain` empties the queue on the first attempt, then no backoff wait elapses before returning.",
         "When `Drain` is called twice in sequence, then the second call issues no request when the queue is already empty."
       ],
+      "workdirSource": "defaulted",
+      "priorErrors": [],
+      "priorFailures": [],
+      "storyPoints": 1,
       "outOfScope": [
         "No change to request grouping, acknowledgment or invalid-sample counting (US-002/US-003).",
         "No reload blocking, producer join, or process-level phase reporting (US-006/US-007)."
-      ],
-      "workdirSource": "defaulted"
+      ]
     },
     {
       "id": "US-005",
@@ -245,11 +261,14 @@
         "When `Seal()` is called twice, then both calls return without panicking and further `Start` calls still return `ErrSealed`.",
         "When `Start` is called after a completed `Stop()` and before `Seal()`, then it returns nil and starts the new worker set."
       ],
+      "workdirSource": "defaulted",
+      "priorErrors": [],
+      "priorFailures": [],
+      "storyPoints": 1,
       "outOfScope": [
         "No change to probe scheduling cadence, jitter, or the concurrency semaphore.",
         "No main-process shutdown orchestration (US-006, US-007)."
-      ],
-      "workdirSource": "defaulted"
+      ]
     },
     {
       "id": "US-006",
@@ -300,11 +319,14 @@
         "When a reload calls `gate.end()` before shutdown's gate wait begins, then shutdown proceeds immediately to sealing the runner.",
         "When `reloadGate.begin()` is called after `close()`, then the caller's reload is abandoned and no runner mutation occurs."
       ],
+      "workdirSource": "defaulted",
+      "priorErrors": [],
+      "priorFailures": [],
+      "storyPoints": 1,
       "outOfScope": [
         "The final drain step and normal-push quiescence (US-007).",
         "No change to config reload validation, target building, or probe scheduling."
-      ],
-      "workdirSource": "defaulted"
+      ]
     },
     {
       "id": "US-007",
@@ -352,12 +374,15 @@
         "When `shutdown` is called twice with the same deadline, then the second call performs no drain request and returns immediately with the queued count at that instant.",
         "When the viewer stalls during the drain, then the process exits at the deadline with `Phase: \"drain\"` and `Reason` equal to `deadline expired`."
       ],
+      "workdirSource": "defaulted",
+      "priorErrors": [],
+      "priorFailures": [],
+      "storyPoints": 1,
       "outOfScope": [
         "No change to the reload gate, budget computation, producer join or metrics-server stop (US-006).",
         "No change to the push client's delivery, splitting or retry internals (US-002 to US-004).",
         "No persistence or viewer changes."
-      ],
-      "workdirSource": "defaulted"
+      ]
     }
   ],
   "analysis": "Scope: deliver PULSE-1 (/pulse/tickets/PULSE-1) and PULSE-7 (/pulse/tickets/PULSE-7) in one PR; both act on the prober's single in-memory push queue and must hold during normal pushes and the final drain.\n\nRepo shape (Go module `pulse`): prober binary at `cmd/prober/main.go`, prober-only packages `internal/push`, `internal/schedule`, `internal/metrics`, `internal/probe`, `internal/state`, `internal/uptime`, shared wire contract `internal/model`, viewer packages `internal/httpapi`, `internal/viewer`, `internal/store`.\n\nKey files and current defects:\n- `internal/push/push.go`: `Client` keeps `mu`-guarded `queue []entry{seq uint64; r model.Result}`, `nextSeq`, `dropped` (L58-80). `Enqueue` (L139-158) appends one entry and evicts the oldest while `len(queue) > QueueSize`, incrementing `c.dropped` once per eviction and notifying `obs.PushDropped()` outside the lock. `flush` (L238-323) snapshots the prefix `c.queue[:MaxBatch]` in ONE request and, on success, removes everything with `e.seq > lastSent` — so all entries of the snapshot are acknowledged together. `Run` (L173-208) on `ctx.Done()` calls `finalFlush` (L214-229) which builds its own `context.WithTimeout(context.Background(), cfg.Timeout)` and `return`s on the first error: one deadline for the whole drain, no retry/backoff, and the drain runs inside `Run`, so the process cannot order drain after the producer join; worse, each later phase in main gets its own fresh timeout. `post` (L325-360) sets `c.windowSupport = false` on ANY 400 (the window-feature fallback), discards up to 4096 bytes of the response body (never logged — keep it that way), returns `fmt.Errorf(\"push: viewer returned %s\", resp.Status)` (status only, safe) and holds the bearer token in a header. There is no logger, no invalid-result path, and nothing splits a batch.\n- `internal/model/model.go`: `Batch.Validate()` (L93-131) is the only place per-result rules live: `results[i]: target is required`, `results[i] (target): at is required`, plus the intra-batch duplicate key `r.Target + \"\\x00\" + fmt.Sprint(r.At.UnixNano())` (L112-115) → `results[i] (target): duplicate (target, at) in the batch`. `Result` has no exported validator and no key accessor, so the push client cannot classify a single result with the same rules. Consequence today: one bad sample or two samples sharing `(target, at)` make the whole batch permanently 400 and the prober retries the unchanged batch forever, also blocking every later valid result behind it (head-of-line). NOTE `Batch.Validate()` also requires `InventoryRevision > 0` when `len(Results) == 0`, which is how the idle heartbeat in `TestIdlePushSendsHeartbeat` works — that behavior must survive.\n- `internal/httpapi/api.go` `ingest` (L185-232): `MaxBytesReader(4MB)`, `DisallowUnknownFields()`, token check, `Ingest.Authorize(batch.Prober.Name, token)` → 401, `batch.Validate()` → 400 `invalid batch: <err>`, `viewer.Ingest` → 204 + header `Pulse-Inventory-Features: maintenance-windows`. Any 4xx (auth, malformed, generic) is indistinguishable from a bad sample at the client; the client must therefore NOT infer invalidity from a response — only from the shared per-result rule.\n- `internal/metrics/metrics.go`: push collectors are `pulse_push_queued`, `pulse_push_dropped_total`, `pulse_push_failures_total`, `pulse_push_last_success_timestamp_seconds` (L39-57), consumed through `Observer`-shaped methods `PushQueued/PushDropped/PushFailed/PushSucceeded` (L155-165). No invalid counter exists; `pulse_push_dropped_total` help text is \"Results dropped because the push queue was full.\" — must stay overflow-only.\n- `cmd/prober/main.go`: `pushDone` channel with `go pusher.Run(ctx)` (L124-135); `handle` callback (L141-176) enqueues `toModelResult(...)` and calls `pusher.FlushNow()` on a state change; `runner := schedule.New(...)`, `runner.Start(ctx, toSchedule(targets), handle)` (L182-183); `reloadOnHUP` goroutine (L228-269) does `runner.Stop()` then `mu.Lock(); *current = newTargets; ...; runner.Start(ctx, toSchedule(newTargets), handle)`; shutdown tail (L205-216) is `<-ctx.Done()` → `runner.Stop()` (unbounded `wg.Wait()`) → `<-pushDone` → `server.Shutdown(context.WithTimeout(..., 5s))`. Three independent waits with three separate budgets, no reload blocking (a SIGHUP arriving during shutdown can restart workers AFTER `runner.Stop()` returned, resurrecting probes during exit), and the final drain already happened inside `Run` while the reload goroutine was still live.\n- `internal/schedule/runner.go`: `Start` (L44-58) unconditionally adds workers and stores `cancel`; `Stop` (L60-71) cancels then `wg.Wait()` with no bound and no sealing, so `Start` after `Stop` is legal (used by reload) and concurrent `Start`/`Stop` can `wg.Add` while `Stop` waits (WaitGroup misuse + resurrected workers). `worker` (L73-108) discards a probe result when the context is cancelled — keep that. There are currently NO tests for `internal/schedule`; the spec requires `go test -race ./internal/schedule`, so a runner test file is expected.\n\nImpacted files: `internal/model/model.go`, `internal/push/push.go`, `internal/metrics/metrics.go`, `internal/schedule/runner.go`, `cmd/prober/main.go` (+ new `cmd/prober/shutdown.go`). Consumers to check: `internal/httpapi` and `internal/store` keep calling `Batch.Validate()` (their tests only assert rejection, not exact message text, so shared-rule refactor is safe if index prefixes are preserved); `cmd/prober/main.go` is the only caller of `schedule.Runner` and `push.New`.\n\nRisks / compatibility:\n- `push.New(cfg Config, obs Observer)` must keep its 2-arg signature (push_test.go helper `newClient` relies on it): add `Logger *slog.Logger` to `Config` with a `slog.Default()` fallback instead of a new parameter.\n- Existing `internal/push/push_test.go` tests to keep green or deliberately evolve: `TestShutdownFlushesQueuedResults` (currently asserts `Run` drains on cancel — the new design moves draining to an explicit `Drain(ctx)` driven by the shutdown budget, so this test is rewritten against `Drain`), `TestIdlePushSendsHeartbeat` (zero-result inventory heartbeat with `InventoryRevision > 0`), `TestQueueIsBoundedAndDropsOldest` (overflow eviction + single drop count), `TestInventoryRevisionFollowsSnapshotNotMeasurementTime`, `TestFlushNowBeatsTheInterval`, `TestRetriesUntilAccepted`.\n- `schedule.Runner.Start` gaining an error return touches both call sites in main.go; sealing must also cover the reload path.\n- Concurrency: every removal path (overflow in `Enqueue`, invalid discard, ack of a request) must classify an entry at most once under one lock acquisition, keyed by the entry's `seq` (entries with identical `(target, at)` keys are independent identities).\n- Metrics additive only: new `pulse_push_invalid_total`; `pulse_push_dropped_total` must never count invalid discards.\n- Diagnostics: transport error text and response bodies are untrusted; logs and reports carry only bounded classes/status codes, never the bearer token, request payload, response body or URL userinfo.\n\nMigration/architecture decisions: one ordered shutdown path owned by main, driven by a single absolute deadline computed at shutdown request (`push.Client.Timeout()` in push mode, 5s otherwise); push client gains an explicit `Drain(ctx) Report`; runner gains `Seal()` + bounded `Wait(ctx)`; reloads and shutdown serialize through a gate; no persistence or viewer changes.",
