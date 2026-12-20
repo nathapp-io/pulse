@@ -180,7 +180,11 @@ func main() {
 	}
 
 	runner := schedule.New(cfg.Prober.MaxConcurrentProbes)
-	runner.Start(ctx, toSchedule(targets), handle)
+	if err := runner.Start(ctx, toSchedule(targets), handle); err != nil {
+		// A fresh runner is never sealed; report it rather than probing nothing.
+		logger.Error("cannot start the probe workers", "error", err)
+		os.Exit(1)
+	}
 
 	server := &http.Server{
 		Addr:              cfg.Prober.MetricsListen,
@@ -263,7 +267,11 @@ func reloadOnHUP(
 			*current = newTargets
 			*currentHash = newCfg.SourceHash
 			mu.Unlock()
-			runner.Start(ctx, toSchedule(newTargets), handle)
+			if err := runner.Start(ctx, toSchedule(newTargets), handle); err != nil {
+				// Sealed for shutdown: the reload must not resurrect workers.
+				logger.Error("configuration reloaded but no workers started", "error", err)
+				continue
+			}
 			logger.Info("configuration reloaded", "targets", len(newTargets))
 		}
 	}
