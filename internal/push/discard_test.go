@@ -92,8 +92,9 @@ func TestConcurrentOverflowAndInvalidDiscardCountEachEntryOnce(t *testing.T) {
 	defer srv.Close()
 
 	obs := &fakeObserver{}
+	const queueSize = 4
 	c := newClient(t, srv.URL, obs, func(cfg *Config) {
-		cfg.QueueSize = 4
+		cfg.QueueSize = queueSize
 		cfg.Interval = 2 * time.Millisecond
 		cfg.MinBackoff = 2 * time.Millisecond
 		cfg.MaxBackoff = 5 * time.Millisecond
@@ -153,6 +154,9 @@ func TestConcurrentOverflowAndInvalidDiscardCountEachEntryOnce(t *testing.T) {
 	}
 	if got := c.Dropped(); got != uint64(dropped) {
 		t.Fatalf("Dropped() = %d, want %d to match the observer", got, dropped)
+	}
+	if got := obs.peakQueued(); got == 0 || got > queueSize {
+		t.Fatalf("peak reported queue depth = %d, want it observed and bounded by the queue size %d", got, queueSize)
 	}
 }
 

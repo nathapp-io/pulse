@@ -49,6 +49,13 @@ func (f *fakeObserver) droppedCount() int {
 	return f.dropped
 }
 
+// peakQueued reports the largest queue depth the client ever reported.
+func (f *fakeObserver) peakQueued() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.everQueued
+}
+
 func (f *fakeObserver) snapshot() (queued, dropped, succeeded, failed int) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
