@@ -3,7 +3,7 @@
   "feature": "prober-push-reliability",
   "branchName": "feat/prober-push-reliability",
   "createdAt": "2026-12-20T10:03:53.695Z",
-  "updatedAt": "2026-12-20T11:25:27.047Z",
+  "updatedAt": "2026-12-20T11:44:14.399Z",
   "userStories": [
     {
       "id": "US-001",
@@ -256,14 +256,17 @@
         "concurrency"
       ],
       "dependencies": [],
-      "status": "pending",
-      "passes": false,
+      "status": "passed",
+      "passes": true,
       "attempts": 0,
       "escalations": [],
       "routing": {
         "complexity": "complex",
         "testStrategy": "three-session-tdd-lite",
-        "reasoning": "Concurrency correctness on WaitGroup generation scoping and sealing; small file but race-sensitive and consumed by the shutdown orchestration stories."
+        "reasoning": "Concurrency correctness on WaitGroup generation scoping and sealing; small file but race-sensitive and consumed by the shutdown orchestration stories.",
+        "initialComplexity": "complex",
+        "modelTier": "balanced",
+        "initialModelTier": "balanced"
       },
       "contextFiles": [
         "internal/schedule/runner.go",
@@ -277,6 +280,7 @@
       "priorErrors": [],
       "priorFailures": [],
       "storyPoints": 1,
+      "storyGitRef": "0d3017ee6c681f3168bc02e0bcf2f6814a6fdea7",
       "outOfScope": [
         "No change to probe scheduling cadence, jitter, or the concurrency semaphore.",
         "No main-process shutdown orchestration (US-006, US-007)."
