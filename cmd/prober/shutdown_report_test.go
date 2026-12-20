@@ -25,6 +25,7 @@ func TestShutdownReportsMetricsServerPhaseWhenStopExceedsDeadline(t *testing.T) 
 	report := shutdown(shutdownDeps{
 		deadline: start.Add(200 * time.Millisecond),
 		pusher:   pusher,
+		pushDone: closedPushDone(),
 		runner:   schedule.New(1),
 		server:   b.srv,
 		gate:     &reloadGate{},
@@ -34,14 +35,14 @@ func TestShutdownReportsMetricsServerPhaseWhenStopExceedsDeadline(t *testing.T) 
 	if report.Phase != "metrics-server" || report.Complete {
 		t.Fatalf("report = %+v, want an incomplete metrics-server report", report)
 	}
-	if report.Queued != 2 || report.Reason != testReasonDeadline {
-		t.Fatalf("report = %+v, want queued 2 and the bounded deadline reason", report)
+	if report.Queued != 0 || report.Reason != testReasonDeadline {
+		t.Fatalf("report = %+v, want drained queue 0 and the bounded deadline reason", report)
 	}
 	if elapsed < 150*time.Millisecond || elapsed > time.Second {
 		t.Fatalf("shutdown took %v, want bounded by the 200ms deadline", elapsed)
 	}
-	if requests.Load() != 0 {
-		t.Fatal("viewer received a request, want no drain")
+	if requests.Load() != 1 {
+		t.Fatalf("viewer received %d requests, want one drain before metrics stop", requests.Load())
 	}
 	b.unblock()
 }

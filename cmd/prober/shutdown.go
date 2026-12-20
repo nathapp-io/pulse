@@ -128,17 +128,22 @@ func shutdown(d shutdownDeps) shutdownReport {
 	ctx, cancel := context.WithDeadline(context.Background(), d.deadline)
 	defer cancel()
 
-	// Stop new reloads first, then let an in-flight reload finish, bounded by
-	// the same deadline, before the runner is sealed.
+	// Close the reload gate and block new normal flushes immediately, before
+	// waiting for any reload or producer. Cancellation also interrupts an
+	// active normal request; its outcome is joined below, never raced by Drain.
 	if d.gate != nil {
 		d.gate.close()
-		if !d.gate.wait(ctx) {
-			return d.blocked("reload")
-		}
+	}
+	if d.pusher != nil && d.cancelRun != nil {
+		d.cancelRun()
+	}
+	if d.gate != nil && !d.gate.wait(ctx) {
+		return d.blocked("reload")
 	}
 
-	// The gate is quiet and closed: cancel the runtime and join the producers.
-	if d.cancelRun != nil {
+	// The gate is quiet and closed: cancel non-push runtimes here, preserving
+	// their reload ordering, then seal and join all producer callbacks.
+	if d.pusher == nil && d.cancelRun != nil {
 		d.cancelRun()
 	}
 	if d.runner != nil {
@@ -148,11 +153,28 @@ func shutdown(d shutdownDeps) shutdownReport {
 		}
 	}
 
-	// US-007 continues here: block normal flushes, join the push run loop
-	// (d.pushDone) inside this same deadline, apply its outcome and run the
-	// final drain before the metrics server stops. US-006 stops at the
-	// producer join.
-	_ = d.pushDone
+	if d.pusher != nil {
+		// Run has applied all acknowledgements (or retained unacknowledged
+		// entries) before pushDone closes. Never drain an unfinished outcome.
+		if !waitForPush(ctx, d.pushDone) {
+			return d.blocked("normal-push")
+		}
+		if d.pusher.Queued() > 0 {
+			if !time.Now().Before(d.deadline) {
+				return d.blocked("drain")
+			}
+			// The runtime context was cancelled above. Drain needs its own
+			// context, but receives only what remains of the original budget.
+			drainCtx, cancelDrain := context.WithDeadline(context.Background(), d.deadline)
+			rep := d.pusher.Drain(drainCtx)
+			cancelDrain()
+			if rep.Incomplete || rep.Remaining != 0 {
+				return d.incomplete(shutdownReport{
+					Phase: "drain", Reason: rep.Reason, Queued: rep.Remaining,
+				})
+			}
+		}
+	}
 
 	// The metrics server gets the same absolute deadline, never a fresh one.
 	if d.server != nil {
@@ -171,18 +193,38 @@ func (d shutdownDeps) blocked(phase string) shutdownReport {
 		// Cancel outstanding work on expiry but never wait on it.
 		d.cancelRun()
 	}
-	report := shutdownReport{
-		Phase:    phase,
-		Reason:   shutdownReasonDeadline,
-		Queued:   queued(d.pusher),
-		Complete: false,
-	}
+	return d.incomplete(shutdownReport{
+		Phase:  phase,
+		Reason: shutdownReasonDeadline,
+		Queued: queued(d.pusher),
+	})
+}
+
+// incomplete logs the bounded outcome exactly once; the caller returns without
+// starting any later phase or granting another delivery attempt.
+func (d shutdownDeps) incomplete(report shutdownReport) shutdownReport {
 	d.logger.Warn("shutdown incomplete",
 		"phase", report.Phase,
 		"reason", report.Reason,
 		"queued", report.Queued,
 	)
 	return report
+}
+
+// waitForPush prefers an already-applied outcome, even when the deadline has
+// just expired. A nil done channel is unfinished, not proof of quiescence.
+func waitForPush(ctx context.Context, done <-chan struct{}) bool {
+	select {
+	case <-done:
+		return true
+	default:
+	}
+	select {
+	case <-done:
+		return true
+	case <-ctx.Done():
+		return false
+	}
 }
 
 // queued reports the exact queue depth at the instant it is called, or zero

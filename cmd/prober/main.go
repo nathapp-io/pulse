@@ -219,6 +219,8 @@ func main() {
 		cancelRun: cancelRun, runner: runner, server: server,
 		gate: gate, logger: logger,
 	})
+	// shutdown has already logged any incomplete outcome. Exit directly: an
+	// unfinished reload, callback or push must never add an unbounded wait.
 }
 
 // reloadOnHUP applies a new configuration only if it is valid; a rejected file
