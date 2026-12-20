@@ -3,7 +3,7 @@
   "feature": "prober-push-reliability",
   "branchName": "feat/prober-push-reliability",
   "createdAt": "2026-12-20T10:03:53.695Z",
-  "updatedAt": "2026-12-20T10:34:05.065Z",
+  "updatedAt": "2026-12-20T10:55:05.790Z",
   "userStories": [
     {
       "id": "US-001",
@@ -143,14 +143,17 @@
         "US-001",
         "US-002"
       ],
-      "status": "pending",
-      "passes": false,
+      "status": "passed",
+      "passes": true,
       "attempts": 0,
       "escalations": [],
       "routing": {
         "complexity": "complex",
         "testStrategy": "three-session-tdd",
-        "reasoning": "Request grouping plus exact per-request acknowledgement under concurrent enqueue/overflow, and diagnostics derived from responses that carry the bearer token; exposed credentials make this security-critical."
+        "reasoning": "Request grouping plus exact per-request acknowledgement under concurrent enqueue/overflow, and diagnostics derived from responses that carry the bearer token; exposed credentials make this security-critical.",
+        "initialComplexity": "complex",
+        "modelTier": "balanced",
+        "initialModelTier": "balanced"
       },
       "contextFiles": [
         "internal/push/push.go",
@@ -169,6 +172,7 @@
       "priorErrors": [],
       "priorFailures": [],
       "storyPoints": 1,
+      "storyGitRef": "41e2595da0c2218dac1f61079e7525751ea30e4d",
       "outOfScope": [
         "No change to the invalid-sample classification or `pulse_push_invalid_total` (US-002).",
         "No change to retry delays, drain deadline, or shutdown ordering (US-004/US-006/US-007)."
