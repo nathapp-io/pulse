@@ -59,13 +59,6 @@ func (v *scriptedViewer) accepted() []model.Batch {
 	return append([]model.Batch(nil), v.batches...)
 }
 
-// requestCount reports how many requests reached the viewer, accepted or not.
-func (v *scriptedViewer) requestCount() int {
-	v.mu.Lock()
-	defer v.mu.Unlock()
-	return v.requests
-}
-
 // deliveredResults counts the results the viewer accepted.
 func (v *scriptedViewer) deliveredResults() int {
 	n := 0
