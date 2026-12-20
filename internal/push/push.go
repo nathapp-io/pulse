@@ -83,7 +83,8 @@ type Client struct {
 
 	notify chan struct{}
 
-	// Only the delivery loop takes inventory snapshots, including during its final flush.
+	// Only delivery takes inventory snapshots, and the caller serializes it: the
+	// run loop and Drain never overlap, so neither needs a lock here.
 	lastInventoryRevision int64
 	windowSupport         bool
 
@@ -190,8 +191,10 @@ func (c *Client) FlushNow() {
 	}
 }
 
-// Run pushes until ctx is cancelled, then makes one final attempt so a clean
-// shutdown does not throw away results the viewer never saw.
+// Run pushes on the configured cadence until ctx is cancelled, then stops the
+// loop and returns once any in-flight request has been acknowledged or
+// cancelled by ctx. It never drains: the caller owns the shutdown budget and
+// calls Drain.
 func (c *Client) Run(ctx context.Context) {
 	timer := time.NewTimer(c.cfg.Interval)
 	defer timer.Stop()
@@ -201,16 +204,22 @@ func (c *Client) Run(ctx context.Context) {
 	for {
 		select {
 		case <-ctx.Done():
-			c.finalFlush()
 			return
 		case <-c.notify:
 		case <-timer.C:
 		}
 
+		// ctx and the notify channel can be ready at once: a cancelled run must
+		// not start another delivery of its own.
+		if ctx.Err() != nil {
+			return
+		}
+
 		err := c.flush(ctx)
 		if err != nil {
 			if ctx.Err() != nil {
-				c.finalFlush()
+				// The request was cancelled by the run context. Whatever it did
+				// not acknowledge is still queued for the caller's drain.
 				return
 			}
 			backoff = nextBackoff(backoff, c.cfg.MinBackoff, c.cfg.MaxBackoff)
@@ -229,25 +238,6 @@ func (c *Client) Run(ctx context.Context) {
 	}
 }
 
-// finalFlush delivers what is queued, with its own deadline since the run
-// context is already cancelled. It loops so a backlog larger than one batch is
-// not silently abandoned at shutdown.
-func (c *Client) finalFlush() {
-	if c.Queued() == 0 {
-		return
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), c.cfg.Timeout)
-	defer cancel()
-	for c.Queued() > 0 {
-		if err := c.flush(ctx); err != nil {
-			return
-		}
-		if ctx.Err() != nil {
-			return
-		}
-	}
-}
-
 func resetTimer(t *time.Timer, d time.Duration) {
 	if !t.Stop() {
 		select {
@@ -258,11 +248,107 @@ func resetTimer(t *time.Timer, d time.Duration) {
 	t.Reset(d)
 }
 
-// flush sends at most MaxBatch queued results, one request per group of entries
-// that share no (target, at) key, and acknowledges each group only after its own
-// request succeeds. A failure leaves that group and the unsent tail queued for
-// the next attempt. Individually unstorable entries are discarded first.
+// Timeout reports the effective per-request timeout this client was built with,
+// so a caller can derive the shutdown budget without repeating New's defaults.
+func (c *Client) Timeout() time.Duration {
+	return c.cfg.Timeout
+}
+
+// Report is the outcome of a shutdown drain.
+type Report struct {
+	Delivered  int    // entries acknowledged by a 2xx response during this drain
+	Remaining  int    // Client.Queued() at the instant the drain stopped
+	Incomplete bool   // true when the queue was not emptied
+	Reason     string // bounded class, never a raw error, body, URL or credential
+}
+
+// Drain delivers queued results and reports exactly what was left. It loops
+// while entries remain, sending one batch attempt per iteration, and retries
+// every delivery failure with the configured backoff progression while time
+// remains. One deadline governs every attempt, wait and request group: the
+// caller's ctx deadline is never extended after a request, a retry or a batch,
+// and no request is issued once it has passed.
+func (c *Client) Drain(ctx context.Context) Report {
+	report := Report{}
+	backoff := time.Duration(0)
+
+	for {
+		if c.Queued() == 0 {
+			report.Remaining = 0
+			report.Incomplete = false
+			report.Reason = reasonQueueEmpty
+			return report
+		}
+		if err := ctx.Err(); err != nil {
+			return c.stopDrain(report, err)
+		}
+
+		delivered, err := c.flushAttempt(ctx)
+		report.Delivered += delivered
+		if err == nil {
+			// A split batch or a capped one can leave a backlog behind: drain it
+			// instead of backing off.
+			backoff = 0
+			continue
+		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			// The deadline expired (or the caller cancelled) while the request
+			// was in flight; its unacknowledged entries stay queued.
+			return c.stopDrain(report, ctxErr)
+		}
+
+		backoff = nextBackoff(backoff, c.cfg.MinBackoff, c.cfg.MaxBackoff)
+		if !waitForRetry(ctx, backoff) {
+			return c.stopDrain(report, ctx.Err())
+		}
+	}
+}
+
+// waitForRetry waits out a backoff delay, reporting false as soon as ctx ends
+// so no sleep outlives the deadline.
+func waitForRetry(ctx context.Context, d time.Duration) bool {
+	if d <= 0 {
+		return ctx.Err() == nil
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
+}
+
+// stopDrain fills in the report for a drain that ended with entries still
+// queued: Remaining is the queue depth at that instant and Reason is the
+// bounded class of what ended the drain.
+func (c *Client) stopDrain(report Report, cause error) Report {
+	report.Remaining = c.Queued()
+	if report.Remaining == 0 {
+		report.Incomplete = false
+		report.Reason = reasonQueueEmpty
+		return report
+	}
+	report.Incomplete = true
+	report.Reason = drainReason(cause)
+	return report
+}
+
+// flush sends one batch attempt and reports only its error. See flushAttempt.
 func (c *Client) flush(ctx context.Context) error {
+	_, err := c.flushAttempt(ctx)
+	return err
+}
+
+// flushAttempt sends at most MaxBatch queued results, one request per group of
+// entries that share no (target, at) key, and acknowledges each group only
+// after its own request succeeds. A failure leaves that group and the unsent
+// tail queued for the next attempt. Individually unstorable entries are
+// discarded first. It returns how many entries the viewer acknowledged with a
+// 2xx response during this attempt.
+func (c *Client) flushAttempt(ctx context.Context) (int, error) {
+	acked := 0
 	c.mu.Lock()
 	n := len(c.queue)
 	if n > c.cfg.MaxBatch {
@@ -270,7 +356,7 @@ func (c *Client) flush(ctx context.Context) error {
 	}
 	if n == 0 && c.cfg.Inventory == nil {
 		c.mu.Unlock()
-		return nil
+		return acked, nil
 	}
 	snapshot := make([]entry, n)
 	copy(snapshot, c.queue[:n])
@@ -285,7 +371,7 @@ func (c *Client) flush(ctx context.Context) error {
 	}
 	if len(groups) == 0 {
 		if targets == nil {
-			return nil
+			return acked, nil
 		}
 		// The inventory-only heartbeat: a declaration with no results.
 		groups = [][]entry{nil}
@@ -295,17 +381,17 @@ func (c *Client) flush(ctx context.Context) error {
 		if err := c.post(ctx, c.payloadFor(group, targets, configHash)); err != nil {
 			c.obs.PushFailed()
 			c.logPushFailed(err)
-			return err
+			return acked, err
 		}
 		// Acknowledge exactly what this request carried. Entries added while it
 		// was in flight, and entries of later groups, are kept in order.
 		if len(group) > 0 {
-			c.ack(seqsOf(group))
+			acked += c.ack(seqsOf(group))
 			c.obs.PushQueued(c.Queued())
 		}
 		c.obs.PushSucceeded(c.now())
 	}
-	return nil
+	return acked, nil
 }
 
 // splitBatch cuts the snapshot into consecutive request groups in queue order,
@@ -432,7 +518,7 @@ func (c *Client) post(ctx context.Context, batch model.Batch) error {
 		if resp.StatusCode == http.StatusBadRequest {
 			c.windowSupport = false
 		}
-		return &pushError{class: fmt.Sprintf("viewer returned %d", resp.StatusCode)}
+		return &pushError{class: fmt.Sprintf("viewer returned %d", resp.StatusCode), status: resp.StatusCode}
 	}
 	c.windowSupport = resp.Header.Get(model.InventoryFeatureHeader) == model.WindowFeature
 	return nil

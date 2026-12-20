@@ -308,34 +308,6 @@ func TestRetriesUntilAccepted(t *testing.T) {
 	}
 }
 
-func TestShutdownFlushesQueuedResults(t *testing.T) {
-	rec := &recorder{}
-	srv := httptest.NewServer(rec.handler())
-	defer srv.Close()
-
-	// Interval far longer than the test: only the shutdown flush can deliver.
-	c := newClient(t, srv.URL, nil, func(cfg *Config) { cfg.Interval = time.Hour })
-
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan struct{})
-	go func() {
-		c.Run(ctx)
-		close(done)
-	}()
-
-	c.Enqueue(testResult("api", time.Now().UTC()))
-	cancel()
-
-	select {
-	case <-done:
-	case <-time.After(10 * time.Second):
-		t.Fatal("Run did not return after cancel")
-	}
-	if rec.count() != 1 {
-		t.Fatalf("batches after shutdown = %d, want 1 (shutdown must not drop results)", rec.count())
-	}
-}
-
 func TestNextBackoffGrowsAndCaps(t *testing.T) {
 	min, max := time.Second, 60*time.Second
 	d := time.Duration(0)
