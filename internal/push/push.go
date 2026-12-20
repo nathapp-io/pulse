@@ -258,9 +258,10 @@ func resetTimer(t *time.Timer, d time.Duration) {
 	t.Reset(d)
 }
 
-// flush sends at most MaxBatch queued results. On success it removes exactly the
-// entries that were sent; on failure they stay queued for the next attempt.
-// Individually unstorable entries are discarded before anything is sent.
+// flush sends at most MaxBatch queued results, one request per group of entries
+// that share no (target, at) key, and acknowledges each group only after its own
+// request succeeds. A failure leaves that group and the unsent tail queued for
+// the next attempt. Individually unstorable entries are discarded first.
 func (c *Client) flush(ctx context.Context) error {
 	c.mu.Lock()
 	n := len(c.queue)
@@ -271,68 +272,129 @@ func (c *Client) flush(ctx context.Context) error {
 		c.mu.Unlock()
 		return nil
 	}
-	batch := make([]entry, n)
-	copy(batch, c.queue[:n])
+	snapshot := make([]entry, n)
+	copy(snapshot, c.queue[:n])
 	c.mu.Unlock()
 
-	batch = c.discardInvalid(batch)
+	groups := splitBatch(c.discardInvalid(snapshot))
 
+	var targets []model.TargetSpec
+	var configHash string
+	if c.cfg.Inventory != nil {
+		targets, configHash = c.cfg.Inventory()
+	}
+	if len(groups) == 0 {
+		if targets == nil {
+			return nil
+		}
+		// The inventory-only heartbeat: a declaration with no results.
+		groups = [][]entry{nil}
+	}
+
+	for _, group := range groups {
+		if err := c.post(ctx, c.payloadFor(group, targets, configHash)); err != nil {
+			c.obs.PushFailed()
+			c.logPushFailed(err)
+			return err
+		}
+		// Acknowledge exactly what this request carried. Entries added while it
+		// was in flight, and entries of later groups, are kept in order.
+		if len(group) > 0 {
+			c.ack(seqsOf(group))
+			c.obs.PushQueued(c.Queued())
+		}
+		c.obs.PushSucceeded(c.now())
+	}
+	return nil
+}
+
+// splitBatch cuts the snapshot into consecutive request groups in queue order,
+// starting a new group at the entry whose model.Result.Key() already appears in
+// the current group. Entries are never dropped, coalesced or reordered.
+func splitBatch(snapshot []entry) [][]entry {
+	if len(snapshot) == 0 {
+		return nil
+	}
+	groups := [][]entry{{}}
+	seen := make(map[model.ResultKey]struct{}, len(snapshot))
+	for _, e := range snapshot {
+		key := e.r.Key()
+		if _, dup := seen[key]; dup {
+			groups = append(groups, []entry{})
+			seen = make(map[model.ResultKey]struct{}, 1)
+		}
+		seen[key] = struct{}{}
+		last := len(groups) - 1
+		groups[last] = append(groups[last], e)
+	}
+	return groups
+}
+
+// ack removes exactly the given sequence numbers from the queue, preserving the
+// order of the remaining entries, and returns how many were still present.
+// Entries sharing a model key are independent identities.
+func (c *Client) ack(seqs []uint64) int {
+	if len(seqs) == 0 {
+		return 0
+	}
+	acknowledged := make(map[uint64]struct{}, len(seqs))
+	for _, seq := range seqs {
+		acknowledged[seq] = struct{}{}
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	kept := c.queue[:0]
+	removed := 0
+	for _, e := range c.queue {
+		if _, ok := acknowledged[e.seq]; ok {
+			removed++
+			continue
+		}
+		kept = append(kept, e)
+	}
+	c.queue = kept
+	return removed
+}
+
+// seqsOf lists the queue identities a request group carries.
+func seqsOf(group []entry) []uint64 {
+	seqs := make([]uint64, 0, len(group))
+	for _, e := range group {
+		seqs = append(seqs, e.seq)
+	}
+	return seqs
+}
+
+// payloadFor builds the wire batch for one request group. The inventory
+// declaration, when present, is stamped with a fresh revision: every request is
+// its own declaration. The declaration is not the queued measurements, so after
+// a reload a fresh target list can travel with hours-old samples. Wall time
+// orders snapshots across restarts; the floor handles clock steps and repeated
+// timestamps while this sender is running.
+func (c *Client) payloadFor(group []entry, targets []model.TargetSpec, configHash string) model.Batch {
 	payload := model.Batch{
 		Prober: model.ProberInfo{
 			Name:    c.cfg.ProberName,
 			Version: c.cfg.ProberVersion,
 			Labels:  c.cfg.Labels,
 		},
-		Results: make([]model.Result, 0, len(batch)),
+		ConfigHash: configHash,
+		Targets:    targets,
+		Results:    make([]model.Result, 0, len(group)),
 	}
-	if c.cfg.Inventory != nil {
-		payload.Targets, payload.ConfigHash = c.cfg.Inventory()
-		if payload.Targets != nil {
-			// Stamp the declaration, not the queued measurements: after a reload
-			// a fresh target list can travel with hours-old samples. Wall time
-			// orders snapshots across restarts; the floor handles clock steps
-			// and repeated timestamps while this sender is running.
-			revision := c.now().UnixNano()
-			if revision <= c.lastInventoryRevision {
-				revision = c.lastInventoryRevision + 1
-			}
-			payload.InventoryRevision = revision
-			c.lastInventoryRevision = revision
+	if targets != nil {
+		revision := c.now().UnixNano()
+		if revision <= c.lastInventoryRevision {
+			revision = c.lastInventoryRevision + 1
 		}
+		payload.InventoryRevision = revision
+		c.lastInventoryRevision = revision
 	}
-	for _, e := range batch {
+	for _, e := range group {
 		payload.Results = append(payload.Results, e.r)
 	}
-
-	if len(batch) == 0 && payload.Targets == nil {
-		return nil
-	}
-	if err := c.post(ctx, payload); err != nil {
-		c.obs.PushFailed()
-		return err
-	}
-
-	// Remove what was sent. Entries added while the request was in flight have a
-	// higher sequence number and are kept.
-	if len(batch) == 0 {
-		c.obs.PushSucceeded(c.now())
-		return nil
-	}
-	lastSent := batch[len(batch)-1].seq
-	c.mu.Lock()
-	kept := c.queue[:0]
-	for _, e := range c.queue {
-		if e.seq > lastSent {
-			kept = append(kept, e)
-		}
-	}
-	c.queue = kept
-	queued := len(c.queue)
-	c.mu.Unlock()
-
-	c.obs.PushQueued(queued)
-	c.obs.PushSucceeded(c.now())
-	return nil
+	return payload
 }
 
 func (c *Client) post(ctx context.Context, batch model.Batch) error {
@@ -346,12 +408,12 @@ func (c *Client) post(ctx context.Context, batch model.Batch) error {
 	}
 	body, err := json.Marshal(batch)
 	if err != nil {
-		return fmt.Errorf("encode batch: %w", err)
+		return &pushError{class: classEncode, cause: err}
 	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.cfg.URL, bytes.NewReader(body))
 	if err != nil {
-		return fmt.Errorf("build request: %w", err)
+		return &pushError{class: classRequest, cause: err}
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+c.cfg.Token)
@@ -359,16 +421,18 @@ func (c *Client) post(ctx context.Context, batch model.Batch) error {
 
 	resp, err := c.hc.Do(req)
 	if err != nil {
-		return fmt.Errorf("push: %w", err)
+		return &pushError{class: transportClass(err), cause: err}
 	}
 	defer func() { _ = resp.Body.Close() }()
+	// Drain a bounded prefix and discard it: the body is untrusted, unbounded and
+	// may carry credentials, so it never reaches an error, a log line or a wait.
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
 		if resp.StatusCode == http.StatusBadRequest {
 			c.windowSupport = false
 		}
-		return fmt.Errorf("push: viewer returned %s", resp.Status)
+		return &pushError{class: fmt.Sprintf("viewer returned %d", resp.StatusCode)}
 	}
 	c.windowSupport = resp.Header.Get(model.InventoryFeatureHeader) == model.WindowFeature
 	return nil

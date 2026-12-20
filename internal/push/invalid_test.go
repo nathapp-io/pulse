@@ -88,7 +88,8 @@ func TestInvalidResultAmongValidSamplesIsDiscardedOnce(t *testing.T) {
 }
 
 // AC-2: two queued results sharing (target, at) are individually valid, so
-// neither is ever counted as invalid - that is a batch-level rule.
+// neither is ever counted as invalid - that is a batch-level rule. They travel
+// in separate requests, and both observations are kept.
 func TestDuplicateKeyIsNeverDiscardedAsInvalid(t *testing.T) {
 	rec := &recorder{}
 	srv := httptest.NewServer(rec.handler())
@@ -112,21 +113,21 @@ func TestDuplicateKeyIsNeverDiscardedAsInvalid(t *testing.T) {
 		t.Fatalf("invalid = %d, want 1: only the result without an instant is invalid, never a duplicate (target, at)", got)
 	}
 	batches := rec.all()
-	if len(batches) != 1 {
-		t.Fatalf("batches = %d, want 1", len(batches))
+	if len(batches) != 2 {
+		t.Fatalf("batches = %d, want 2: the shared key keeps the two results out of one request", len(batches))
 	}
-	if len(batches[0].Results) != 2 {
-		t.Fatalf("results = %d, want both same-key results kept", len(batches[0].Results))
+	if len(batches[0].Results) != 1 || len(batches[1].Results) != 1 {
+		t.Fatalf("results per batch = %d and %d, want one each", len(batches[0].Results), len(batches[1].Results))
 	}
-	first, second := batches[0].Results[0], batches[0].Results[1]
+	first, second := batches[0].Results[0], batches[1].Results[0]
 	if first.Key() != second.Key() {
 		t.Fatalf("keys %v and %v differ, want the shared (target, at)", first.Key(), second.Key())
 	}
 	if first.OK == second.OK {
-		t.Fatalf("results %+v both report ok=%t, want both observations preserved", batches[0].Results, first.OK)
+		t.Fatalf("results %+v both report ok=%t, want both observations preserved", first, first.OK)
 	}
 	if got := c.Queued(); got != 0 {
-		t.Fatalf("queued = %d, want 0 after the batch was accepted", got)
+		t.Fatalf("queued = %d, want 0 after both requests were accepted", got)
 	}
 }
 
