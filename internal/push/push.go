@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"math/rand"
 	"net/http"
 	"net/url"
@@ -26,7 +27,11 @@ import (
 // Observer receives queue and delivery counters. metrics.Metrics satisfies it.
 type Observer interface {
 	PushQueued(n int)
+	// PushDropped counts one result evicted because the queue was full.
 	PushDropped()
+	// PushInvalid counts one result discarded because it was individually
+	// unstorable: never a duplicate, a 4xx or a transport error.
+	PushInvalid()
 	PushSucceeded(t time.Time)
 	PushFailed()
 }
@@ -56,6 +61,8 @@ type Config struct {
 	Labels        map[string]string
 	// Inventory snapshots the accepted targets and config hash together.
 	Inventory func() ([]model.TargetSpec, string)
+	// Logger receives bounded, redacted diagnostics. Defaults to slog.Default().
+	Logger *slog.Logger
 }
 
 type entry struct {
@@ -119,6 +126,9 @@ func New(cfg Config, obs Observer) (*Client, error) {
 	}
 	if obs == nil {
 		obs = nopObserver{}
+	}
+	if cfg.Logger == nil {
+		cfg.Logger = slog.Default()
 	}
 
 	transport := http.DefaultTransport.(*http.Transport).Clone()
@@ -250,6 +260,7 @@ func resetTimer(t *time.Timer, d time.Duration) {
 
 // flush sends at most MaxBatch queued results. On success it removes exactly the
 // entries that were sent; on failure they stay queued for the next attempt.
+// Individually unstorable entries are discarded before anything is sent.
 func (c *Client) flush(ctx context.Context) error {
 	c.mu.Lock()
 	n := len(c.queue)
@@ -263,6 +274,8 @@ func (c *Client) flush(ctx context.Context) error {
 	batch := make([]entry, n)
 	copy(batch, c.queue[:n])
 	c.mu.Unlock()
+
+	batch = c.discardInvalid(batch)
 
 	payload := model.Batch{
 		Prober: model.ProberInfo{
@@ -381,5 +394,6 @@ type nopObserver struct{}
 
 func (nopObserver) PushQueued(int)          {}
 func (nopObserver) PushDropped()            {}
+func (nopObserver) PushInvalid()            {}
 func (nopObserver) PushSucceeded(time.Time) {}
 func (nopObserver) PushFailed()             {}

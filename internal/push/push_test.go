@@ -3,6 +3,8 @@ package push
 import (
 	"context"
 	"encoding/json"
+	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -19,6 +21,7 @@ type fakeObserver struct {
 	dropped    int
 	succeeded  int
 	failed     int
+	invalid    int
 }
 
 func (f *fakeObserver) PushQueued(n int) {
@@ -30,8 +33,21 @@ func (f *fakeObserver) PushQueued(n int) {
 	}
 }
 func (f *fakeObserver) PushDropped()            { f.mu.Lock(); f.dropped++; f.mu.Unlock() }
+func (f *fakeObserver) PushInvalid()            { f.mu.Lock(); f.invalid++; f.mu.Unlock() }
 func (f *fakeObserver) PushSucceeded(time.Time) { f.mu.Lock(); f.succeeded++; f.mu.Unlock() }
 func (f *fakeObserver) PushFailed()             { f.mu.Lock(); f.failed++; f.mu.Unlock() }
+
+func (f *fakeObserver) invalidCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.invalid
+}
+
+func (f *fakeObserver) droppedCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.dropped
+}
 
 func (f *fakeObserver) snapshot() (queued, dropped, succeeded, failed int) {
 	f.mu.Lock()
@@ -102,6 +118,8 @@ func newClient(t *testing.T, url string, obs Observer, mutate func(*Config)) *Cl
 		MaxBackoff:    40 * time.Millisecond,
 		ProberName:    "prober-a",
 		ProberVersion: "test",
+		// Diagnostics go nowhere unless a test asks for them (see the AC-10 log test).
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
 		Inventory: func() ([]model.TargetSpec, string) {
 			return []model.TargetSpec{{Name: "api", Group: "web", Type: "http"}}, "hash"
 		},

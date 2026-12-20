@@ -30,6 +30,7 @@ type Metrics struct {
 
 	pushQueued      prometheus.Gauge
 	pushDropped     prometheus.Counter
+	pushInvalid     prometheus.Counter
 	pushFailures    prometheus.Counter
 	pushLastSuccess prometheus.Gauge
 }
@@ -76,6 +77,10 @@ func New() *Metrics {
 			Name: "pulse_push_dropped_total",
 			Help: "Results dropped because the push queue was full.",
 		}),
+		pushInvalid: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "pulse_push_invalid_total",
+			Help: "Results discarded because they were individually invalid (never a duplicate, a 4xx or a transport error).",
+		}),
 		pushFailures: prometheus.NewCounter(prometheus.CounterOpts{
 			Name: "pulse_push_failures_total",
 			Help: "Failed push attempts (retried with backoff; results stay queued).",
@@ -95,7 +100,7 @@ func New() *Metrics {
 	reg.MustRegister(
 		m.success, m.duration, m.statusCode, m.tlsExpiry, m.lastSuccess,
 		m.errorTotal, m.uptimeRatio,
-		m.pushQueued, m.pushDropped, m.pushFailures, m.pushLastSuccess, buildInfo,
+		m.pushQueued, m.pushDropped, m.pushInvalid, m.pushFailures, m.pushLastSuccess, buildInfo,
 		collectors.NewGoCollector(),
 		collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}),
 	)
@@ -157,6 +162,9 @@ func (m *Metrics) PushQueued(n int) { m.pushQueued.Set(float64(n)) }
 
 // PushDropped records one result dropped from a full queue.
 func (m *Metrics) PushDropped() { m.pushDropped.Inc() }
+
+// PushInvalid records one result discarded as individually invalid.
+func (m *Metrics) PushInvalid() { m.pushInvalid.Inc() }
 
 // PushFailed records one failed push attempt.
 func (m *Metrics) PushFailed() { m.pushFailures.Inc() }
