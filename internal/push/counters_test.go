@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"pulse/internal/metrics"
 	"pulse/internal/model"
@@ -169,5 +170,75 @@ func TestInvalidDiscardLogIsBoundedAndRedacted(t *testing.T) {
 	}
 	if len(out) > 1024 {
 		t.Fatalf("log is %d bytes for 2 discards, want bounded output:\n%s", len(out), out)
+	}
+}
+
+// AC-10: the 128-byte bound is a byte bound, but it never splits a multi-byte
+// rune, so the diagnostic stays readable and valid UTF-8.
+func TestInvalidDiscardLogKeepsMultiByteTargetValid(t *testing.T) {
+	rec := &recorder{}
+	srv := httptest.NewServer(rec.handler())
+	defer srv.Close()
+
+	var buf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&buf, nil))
+
+	obs := &fakeObserver{}
+	c := newClient(t, srv.URL, obs, func(cfg *Config) { cfg.Logger = logger })
+
+	// 100 three-byte runes: 300 bytes, so byte 128 lands inside a rune and the
+	// longest whole-rune prefix that fits is 42 runes (126 bytes).
+	target := strings.Repeat("日", 100)
+	c.Enqueue(model.Result{Target: target}) // invalid: no instant
+
+	if err := c.flush(context.Background()); err != nil {
+		t.Fatalf("flush: %v", err)
+	}
+	if got := obs.invalidCount(); got != 1 {
+		t.Fatalf("invalid = %d, want 1", got)
+	}
+
+	out := buf.String()
+	if !utf8.ValidString(out) {
+		t.Fatalf("log is not valid UTF-8, the bound split a rune: %q", out)
+	}
+	if !strings.Contains(out, strings.Repeat("日", 42)) {
+		t.Fatalf("log is missing the 42 whole runes that fit in 128 bytes:\n%s", out)
+	}
+	if strings.Contains(out, strings.Repeat("日", 43)) {
+		t.Fatalf("log kept 43 runes (129 bytes), want the target bounded to at most 128 bytes:\n%s", out)
+	}
+}
+
+// truncate is the bound the discard diagnostic relies on: at most n bytes, never
+// half a rune.
+func TestTruncateKeepsAtMostNbytesOnARuneBoundary(t *testing.T) {
+	three := strings.Repeat("日", 3) // 9 bytes: runes at 0, 3 and 6
+	cases := []struct {
+		name string
+		in   string
+		n    int
+		want string
+	}{
+		{name: "shorter than the bound", in: "abc", n: 8, want: "abc"},
+		{name: "exactly the bound", in: "abcd", n: 4, want: "abcd"},
+		{name: "ascii cut", in: "abcdef", n: 4, want: "abcd"},
+		{name: "multi-byte cut inside a rune", in: three, n: 7, want: strings.Repeat("日", 2)},
+		{name: "multi-byte cut on a boundary", in: three, n: 6, want: strings.Repeat("日", 2)},
+		{name: "multi-byte cut before the first whole rune", in: three, n: 2, want: ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := truncate(tc.in, tc.n)
+			if got != tc.want {
+				t.Fatalf("truncate(%q, %d) = %q, want %q", tc.in, tc.n, got, tc.want)
+			}
+			if len(got) > tc.n {
+				t.Fatalf("truncate(%q, %d) kept %d bytes, want at most %d", tc.in, tc.n, len(got), tc.n)
+			}
+			if !utf8.ValidString(got) {
+				t.Fatalf("truncate(%q, %d) = %q, want a valid UTF-8 prefix", tc.in, tc.n, got)
+			}
+		})
 	}
 }
