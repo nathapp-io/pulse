@@ -3,7 +3,7 @@
   "feature": "prober-push-reliability",
   "branchName": "feat/prober-push-reliability",
   "createdAt": "2026-12-20T10:03:53.695Z",
-  "updatedAt": "2026-12-20T10:12:31.481Z",
+  "updatedAt": "2026-12-20T10:34:05.065Z",
   "userStories": [
     {
       "id": "US-001",
@@ -82,14 +82,17 @@
       "dependencies": [
         "US-001"
       ],
-      "status": "pending",
-      "passes": false,
+      "status": "passed",
+      "passes": true,
       "attempts": 0,
       "escalations": [],
       "routing": {
         "complexity": "complex",
         "testStrategy": "three-session-tdd-lite",
-        "reasoning": "Lock-ordering critical single-count removal across three removal paths plus a new Prometheus collector and observer contract; cross-package (push + metrics)."
+        "reasoning": "Lock-ordering critical single-count removal across three removal paths plus a new Prometheus collector and observer contract; cross-package (push + metrics).",
+        "initialComplexity": "complex",
+        "modelTier": "balanced",
+        "initialModelTier": "balanced"
       },
       "contextFiles": [
         "internal/push/push.go",
@@ -106,6 +109,7 @@
       "priorErrors": [],
       "priorFailures": [],
       "storyPoints": 1,
+      "storyGitRef": "04d56dba4c4bb4a960c79c10a99a6b152bbb35cb",
       "outOfScope": [
         "No batch splitting, request grouping, or duplicate-key handling (covered by US-003).",
         "No change to drain/retry timing or shutdown budget (covered by US-004)."
