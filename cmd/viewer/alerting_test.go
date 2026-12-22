@@ -43,7 +43,7 @@ func TestAlertViewerLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer st.Close()
+	defer func() { _ = st.Close() }()
 	sent := make(chan string, 8)
 	client := &http.Client{Transport: captureTransport(func(r *http.Request) (*http.Response, error) {
 		var payload struct {

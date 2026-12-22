@@ -12,14 +12,16 @@ func TestDeliveryRouteChanges(t *testing.T) {
 	ingestAlert(t, s, evidence(now, "DOWN"), now)
 	first := claim(t, s, now)
 	finish(t, s, first, alerting.Outcome{Class: alerting.Accepted}, now)
-	s.Close()
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
 	cfg.AlertPolicy.Routes[0].Destination = "new-chat"
 	cfg.AlertPolicy.Routes = append(cfg.AlertPolicy.Routes, alerting.Route{Name: "third", Destination: "third", Bot: "third", SilencePeriod: time.Hour})
 	st, err := Open(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer st.Close()
+	defer func() { _ = st.Close() }()
 	s = st.(*sqliteStore)
 	seen := map[string]bool{}
 	for d := claim(t, s, now.Add(time.Minute)); d != nil; d = claim(t, s, now.Add(time.Minute)) {

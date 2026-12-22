@@ -43,7 +43,7 @@ func mustProbe(t *testing.T, p *config.Probe) Prober {
 
 func TestHTTPOK(t *testing.T) {
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		fmt.Fprint(w, "healthy")
+		_, _ = fmt.Fprint(w, "healthy")
 	}))
 	defer ts.Close()
 
@@ -93,7 +93,7 @@ func TestHTTPStatusClassification(t *testing.T) {
 
 func TestHTTPBodyRegex(t *testing.T) {
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		fmt.Fprint(w, `{"status":"ok"}`)
+		_, _ = fmt.Fprint(w, `{"status":"ok"}`)
 	}))
 	defer ts.Close()
 
@@ -112,7 +112,7 @@ func TestHTTPBodyRegex(t *testing.T) {
 func TestHTTPJSONPath(t *testing.T) {
 	const body = `{"status":"ok","db":{"up":true},"checks":[{"name":"a","n":3}]}`
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		fmt.Fprint(w, body)
+		_, _ = fmt.Fprint(w, body)
 	}))
 	defer ts.Close()
 
@@ -170,7 +170,7 @@ func TestHTTPHeaderAssertion(t *testing.T) {
 func TestHTTPTimeoutIsHTTPSlowNotConnect(t *testing.T) {
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		time.Sleep(300 * time.Millisecond)
-		fmt.Fprint(w, "late")
+		_, _ = fmt.Fprint(w, "late")
 	}))
 	defer ts.Close()
 
@@ -203,7 +203,7 @@ func TestHTTPFollowRedirects(t *testing.T) {
 		http.Redirect(w, r, "/ok", http.StatusFound)
 	})
 	mux.HandleFunc("/ok", func(w http.ResponseWriter, _ *http.Request) {
-		fmt.Fprint(w, "done")
+		_, _ = fmt.Fprint(w, "done")
 	})
 	ts := httptest.NewServer(mux)
 	defer ts.Close()
@@ -227,7 +227,7 @@ func TestHTTPFollowRedirects(t *testing.T) {
 
 func TestTLSExpiringWarning(t *testing.T) {
 	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		fmt.Fprint(w, "ok")
+		_, _ = fmt.Fprint(w, "ok")
 	}))
 	defer ts.Close()
 
@@ -253,7 +253,7 @@ func TestTLSExpiringWarning(t *testing.T) {
 
 func TestHTTPBodyTooLarge(t *testing.T) {
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		fmt.Fprint(w, strings.Repeat("x", 4096))
+		_, _ = fmt.Fprint(w, strings.Repeat("x", 4096))
 	}))
 	defer ts.Close()
 

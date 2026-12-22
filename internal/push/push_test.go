@@ -3,6 +3,8 @@ package push
 import (
 	"context"
 	"encoding/json"
+	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -19,6 +21,7 @@ type fakeObserver struct {
 	dropped    int
 	succeeded  int
 	failed     int
+	invalid    int
 }
 
 func (f *fakeObserver) PushQueued(n int) {
@@ -30,8 +33,28 @@ func (f *fakeObserver) PushQueued(n int) {
 	}
 }
 func (f *fakeObserver) PushDropped()            { f.mu.Lock(); f.dropped++; f.mu.Unlock() }
+func (f *fakeObserver) PushInvalid()            { f.mu.Lock(); f.invalid++; f.mu.Unlock() }
 func (f *fakeObserver) PushSucceeded(time.Time) { f.mu.Lock(); f.succeeded++; f.mu.Unlock() }
 func (f *fakeObserver) PushFailed()             { f.mu.Lock(); f.failed++; f.mu.Unlock() }
+
+func (f *fakeObserver) invalidCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.invalid
+}
+
+func (f *fakeObserver) droppedCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.dropped
+}
+
+// peakQueued reports the largest queue depth the client ever reported.
+func (f *fakeObserver) peakQueued() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.everQueued
+}
 
 func (f *fakeObserver) snapshot() (queued, dropped, succeeded, failed int) {
 	f.mu.Lock()
@@ -102,6 +125,8 @@ func newClient(t *testing.T, url string, obs Observer, mutate func(*Config)) *Cl
 		MaxBackoff:    40 * time.Millisecond,
 		ProberName:    "prober-a",
 		ProberVersion: "test",
+		// Diagnostics go nowhere unless a test asks for them (see the AC-10 log test).
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
 		Inventory: func() ([]model.TargetSpec, string) {
 			return []model.TargetSpec{{Name: "api", Group: "web", Type: "http"}}, "hash"
 		},
@@ -280,34 +305,6 @@ func TestRetriesUntilAccepted(t *testing.T) {
 	}
 	if got := c.Queued(); got != 0 {
 		t.Fatalf("queued = %d, want 0 after acceptance", got)
-	}
-}
-
-func TestShutdownFlushesQueuedResults(t *testing.T) {
-	rec := &recorder{}
-	srv := httptest.NewServer(rec.handler())
-	defer srv.Close()
-
-	// Interval far longer than the test: only the shutdown flush can deliver.
-	c := newClient(t, srv.URL, nil, func(cfg *Config) { cfg.Interval = time.Hour })
-
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan struct{})
-	go func() {
-		c.Run(ctx)
-		close(done)
-	}()
-
-	c.Enqueue(testResult("api", time.Now().UTC()))
-	cancel()
-
-	select {
-	case <-done:
-	case <-time.After(10 * time.Second):
-		t.Fatal("Run did not return after cancel")
-	}
-	if rec.count() != 1 {
-		t.Fatalf("batches after shutdown = %d, want 1 (shutdown must not drop results)", rec.count())
 	}
 }
 

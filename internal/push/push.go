@@ -7,13 +7,11 @@
 package push
 
 import (
-	"bytes"
 	"context"
 	"crypto/tls"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
+	"log/slog"
 	"math/rand"
 	"net/http"
 	"net/url"
@@ -26,7 +24,11 @@ import (
 // Observer receives queue and delivery counters. metrics.Metrics satisfies it.
 type Observer interface {
 	PushQueued(n int)
+	// PushDropped counts one result evicted because the queue was full.
 	PushDropped()
+	// PushInvalid counts one result discarded because it was individually
+	// unstorable: never a duplicate, a 4xx or a transport error.
+	PushInvalid()
 	PushSucceeded(t time.Time)
 	PushFailed()
 }
@@ -56,6 +58,8 @@ type Config struct {
 	Labels        map[string]string
 	// Inventory snapshots the accepted targets and config hash together.
 	Inventory func() ([]model.TargetSpec, string)
+	// Logger receives bounded, redacted diagnostics. Defaults to slog.Default().
+	Logger *slog.Logger
 }
 
 type entry struct {
@@ -76,7 +80,8 @@ type Client struct {
 
 	notify chan struct{}
 
-	// Only the delivery loop takes inventory snapshots, including during its final flush.
+	// Only delivery takes inventory snapshots, and the caller serializes it: the
+	// run loop and Drain never overlap, so neither needs a lock here.
 	lastInventoryRevision int64
 	windowSupport         bool
 
@@ -119,6 +124,9 @@ func New(cfg Config, obs Observer) (*Client, error) {
 	}
 	if obs == nil {
 		obs = nopObserver{}
+	}
+	if cfg.Logger == nil {
+		cfg.Logger = slog.Default()
 	}
 
 	transport := http.DefaultTransport.(*http.Transport).Clone()
@@ -180,8 +188,10 @@ func (c *Client) FlushNow() {
 	}
 }
 
-// Run pushes until ctx is cancelled, then makes one final attempt so a clean
-// shutdown does not throw away results the viewer never saw.
+// Run pushes on the configured cadence until ctx is cancelled, then stops the
+// loop and returns once any in-flight request has been acknowledged or
+// cancelled by ctx. It never drains: the caller owns the shutdown budget and
+// calls Drain.
 func (c *Client) Run(ctx context.Context) {
 	timer := time.NewTimer(c.cfg.Interval)
 	defer timer.Stop()
@@ -191,16 +201,22 @@ func (c *Client) Run(ctx context.Context) {
 	for {
 		select {
 		case <-ctx.Done():
-			c.finalFlush()
 			return
 		case <-c.notify:
 		case <-timer.C:
 		}
 
+		// ctx and the notify channel can be ready at once: a cancelled run must
+		// not start another delivery of its own.
+		if ctx.Err() != nil {
+			return
+		}
+
 		err := c.flush(ctx)
 		if err != nil {
 			if ctx.Err() != nil {
-				c.finalFlush()
+				// The request was cancelled by the run context. Whatever it did
+				// not acknowledge is still queued for the caller's drain.
 				return
 			}
 			backoff = nextBackoff(backoff, c.cfg.MinBackoff, c.cfg.MaxBackoff)
@@ -219,25 +235,6 @@ func (c *Client) Run(ctx context.Context) {
 	}
 }
 
-// finalFlush delivers what is queued, with its own deadline since the run
-// context is already cancelled. It loops so a backlog larger than one batch is
-// not silently abandoned at shutdown.
-func (c *Client) finalFlush() {
-	if c.Queued() == 0 {
-		return
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), c.cfg.Timeout)
-	defer cancel()
-	for c.Queued() > 0 {
-		if err := c.flush(ctx); err != nil {
-			return
-		}
-		if ctx.Err() != nil {
-			return
-		}
-	}
-}
-
 func resetTimer(t *time.Timer, d time.Duration) {
 	if !t.Stop() {
 		select {
@@ -246,119 +243,6 @@ func resetTimer(t *time.Timer, d time.Duration) {
 		}
 	}
 	t.Reset(d)
-}
-
-// flush sends at most MaxBatch queued results. On success it removes exactly the
-// entries that were sent; on failure they stay queued for the next attempt.
-func (c *Client) flush(ctx context.Context) error {
-	c.mu.Lock()
-	n := len(c.queue)
-	if n > c.cfg.MaxBatch {
-		n = c.cfg.MaxBatch
-	}
-	if n == 0 && c.cfg.Inventory == nil {
-		c.mu.Unlock()
-		return nil
-	}
-	batch := make([]entry, n)
-	copy(batch, c.queue[:n])
-	c.mu.Unlock()
-
-	payload := model.Batch{
-		Prober: model.ProberInfo{
-			Name:    c.cfg.ProberName,
-			Version: c.cfg.ProberVersion,
-			Labels:  c.cfg.Labels,
-		},
-		Results: make([]model.Result, 0, len(batch)),
-	}
-	if c.cfg.Inventory != nil {
-		payload.Targets, payload.ConfigHash = c.cfg.Inventory()
-		if payload.Targets != nil {
-			// Stamp the declaration, not the queued measurements: after a reload
-			// a fresh target list can travel with hours-old samples. Wall time
-			// orders snapshots across restarts; the floor handles clock steps
-			// and repeated timestamps while this sender is running.
-			revision := c.now().UnixNano()
-			if revision <= c.lastInventoryRevision {
-				revision = c.lastInventoryRevision + 1
-			}
-			payload.InventoryRevision = revision
-			c.lastInventoryRevision = revision
-		}
-	}
-	for _, e := range batch {
-		payload.Results = append(payload.Results, e.r)
-	}
-
-	if len(batch) == 0 && payload.Targets == nil {
-		return nil
-	}
-	if err := c.post(ctx, payload); err != nil {
-		c.obs.PushFailed()
-		return err
-	}
-
-	// Remove what was sent. Entries added while the request was in flight have a
-	// higher sequence number and are kept.
-	if len(batch) == 0 {
-		c.obs.PushSucceeded(c.now())
-		return nil
-	}
-	lastSent := batch[len(batch)-1].seq
-	c.mu.Lock()
-	kept := c.queue[:0]
-	for _, e := range c.queue {
-		if e.seq > lastSent {
-			kept = append(kept, e)
-		}
-	}
-	c.queue = kept
-	queued := len(c.queue)
-	c.mu.Unlock()
-
-	c.obs.PushQueued(queued)
-	c.obs.PushSucceeded(c.now())
-	return nil
-}
-
-func (c *Client) post(ctx context.Context, batch model.Batch) error {
-	if !c.windowSupport && batch.Targets != nil {
-		targets := make([]model.TargetSpec, len(batch.Targets))
-		copy(targets, batch.Targets)
-		for i := range targets {
-			targets[i].MaintenanceWindows = nil
-		}
-		batch.Targets = targets
-	}
-	body, err := json.Marshal(batch)
-	if err != nil {
-		return fmt.Errorf("encode batch: %w", err)
-	}
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.cfg.URL, bytes.NewReader(body))
-	if err != nil {
-		return fmt.Errorf("build request: %w", err)
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+c.cfg.Token)
-	req.Header.Set("User-Agent", "pulse-prober/"+c.cfg.ProberVersion)
-
-	resp, err := c.hc.Do(req)
-	if err != nil {
-		return fmt.Errorf("push: %w", err)
-	}
-	defer func() { _ = resp.Body.Close() }()
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-
-	if resp.StatusCode < 200 || resp.StatusCode > 299 {
-		if resp.StatusCode == http.StatusBadRequest {
-			c.windowSupport = false
-		}
-		return fmt.Errorf("push: viewer returned %s", resp.Status)
-	}
-	c.windowSupport = resp.Header.Get(model.InventoryFeatureHeader) == model.WindowFeature
-	return nil
 }
 
 // nextBackoff doubles the delay up to max, then adds up to 20% jitter so a fleet
@@ -381,5 +265,6 @@ type nopObserver struct{}
 
 func (nopObserver) PushQueued(int)          {}
 func (nopObserver) PushDropped()            {}
+func (nopObserver) PushInvalid()            {}
 func (nopObserver) PushSucceeded(time.Time) {}
 func (nopObserver) PushFailed()             {}

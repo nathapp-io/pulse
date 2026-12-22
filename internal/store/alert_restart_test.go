@@ -14,7 +14,9 @@ func TestRestartPreservesBotWaitAndUncertainSend(t *testing.T) {
 	finish(t, s, first, alerting.Outcome{Class: alerting.Retryable, RetryAfter: 7 * time.Minute, BotLimited: true}, now)
 	reopen := func() {
 		t.Helper()
-		s.Close()
+		if err := s.Close(); err != nil {
+			t.Fatal(err)
+		}
 		st, err := Open(cfg)
 		if err != nil {
 			t.Fatal(err)
@@ -32,7 +34,7 @@ func TestRestartPreservesBotWaitAndUncertainSend(t *testing.T) {
 	}
 	// Crash after making the request, before storing Telegram's acknowledgment.
 	reopen()
-	defer s.Close()
+	defer func() { _ = s.Close() }()
 	if d := claim(t, s, at.Add(5*time.Second)); d != nil {
 		t.Fatal("another chat bypassed the durable claim", d)
 	}
