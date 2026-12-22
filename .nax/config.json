@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "quality": {
+    "commands": {
+      "typecheck": "go vet ./...",
+      "lint": "golangci-lint run",
+      "test": "go test ./..."
+    }
+  }
+}
