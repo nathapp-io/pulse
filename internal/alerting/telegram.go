@@ -58,7 +58,7 @@ func (s *telegramSender) Send(ctx context.Context, m Message) Outcome {
 	if err != nil {
 		return Outcome{Class: Unknown, Reason: "transport"}
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	var reply struct {
 		OK         bool
 		ErrorCode  int `json:"error_code"`

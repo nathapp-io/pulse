@@ -22,7 +22,7 @@ func TestHTTPKeepAlivePhases(t *testing.T) {
 			return
 		}
 		time.Sleep(latency)
-		fmt.Fprint(w, "ok")
+		_, _ = fmt.Fprint(w, "ok")
 	}))
 	defer ts.Close()
 

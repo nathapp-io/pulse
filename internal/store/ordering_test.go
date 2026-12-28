@@ -103,7 +103,7 @@ func TestSQLiteInventoryRollback(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer st.Close()
+	defer func() { _ = st.Close() }()
 	now := time.Now().UTC()
 	b := batchOf("p", []model.TargetSpec{{Name: "old"}}, result("old", now, true, "UP", 1))
 	b.InventoryRevision = 1
@@ -242,7 +242,7 @@ func TestSQLiteMigratesBranchWatermarks(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer st.Close()
+	defer func() { _ = st.Close() }()
 	check := func(since int) {
 		t.Helper()
 		s := snapshotOf(t, st)

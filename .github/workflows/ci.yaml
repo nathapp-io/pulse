@@ -36,6 +36,12 @@ jobs:
 
       - run: go vet ./...
 
+      # Also a check in .nax/config.json: keep the version close to the one used there.
+      - name: golangci-lint
+        uses: golangci/golangci-lint-action@v10
+        with:
+          version: v2.16.0
+
       - name: tests (race)
         run: go test -race -count=1 ./...
 

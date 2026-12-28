@@ -24,7 +24,7 @@ func TestFailedStartupLeavesDatabaseUntouched(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer listener.Close()
+	defer func() { _ = listener.Close() }()
 	t.Setenv("PULSE_TEST_STARTUP_CHILD", "1")
 	t.Setenv("PULSE_LISTEN", listener.Addr().String())
 	t.Setenv("PULSE_STORE", "sqlite")

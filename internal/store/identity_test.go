@@ -180,7 +180,7 @@ func TestSQLiteMigratesLegacyStateAndPersistsInventory(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer st.Close()
+	defer func() { _ = st.Close() }()
 	ingestAll(t, st, batchOf("p", nil, result("new-backlog", now, true, "UP", 2)), now)
 	snap = snapshotOf(t, st)
 	if len(snap.Targets) != 0 || len(snap.Probers) != 1 || len(snap.Probers[0].Targets) != 0 {

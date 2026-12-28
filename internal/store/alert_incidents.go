@@ -76,7 +76,7 @@ func (s *sqliteStore) alertTx(ctx context.Context, fn func(*sql.Tx) error) error
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 	if err := fn(tx); err != nil {
 		return err
 	}
@@ -106,7 +106,7 @@ func (s *sqliteStore) reconcileIncidents(ctx context.Context, tx *sql.Tx, now ti
 	for rows.Next() {
 		var v subjectEvidence
 		if err := rows.Scan(&v.prober, &v.target, &v.status, &v.open); err != nil {
-			rows.Close()
+			_ = rows.Close()
 			return err
 		}
 		subjects = append(subjects, v)
