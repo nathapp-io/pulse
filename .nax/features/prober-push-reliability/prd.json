@@ -1,0 +1,417 @@
+{
+  "project": "pulse",
+  "feature": "prober-push-reliability",
+  "branchName": "feat/prober-push-reliability",
+  "createdAt": "2026-12-20T10:03:53.695Z",
+  "updatedAt": "2026-12-20T12:23:07.595Z",
+  "userStories": [
+    {
+      "id": "US-001",
+      "title": "Shared per-result validation and (target, at) key in internal/model",
+      "description": "**Goal** — Give `internal/model` one exported per-result validator and one `(target, at)` identity so the prober's push client and the viewer's ingest judge an individual result identically.\n\n**Motivation** — Today per-result rules live only inside `model.Batch.Validate()`, so the prober cannot tell a single bad sample from a batch-wide 400, and the viewer's duplicate rule is an unexported string concatenation the client cannot reuse.\n\n**Approach** — In `internal/model/model.go`: add `ResultKey{Target string; At int64}` and `func (r Result) Key() ResultKey` computed from `r.Target` and `r.At.UnixNano()` (so two `time.Time` values for the same instant in different locations share a key); add `func (r Result) Validate() error` returning errors `\"target is required\"` (when `strings.TrimSpace(r.Target) == \"\"`) and `\"at is required\"` (when `r.At.IsZero()`), joined with `errors.Join` so both can be reported; refactor `Batch.Validate()` so each result is checked by `Result.Validate()` and the failure is wrapped with the existing index/target prefix (`results[i]: %w` when the target is empty, `results[i] (<target>): %w` otherwise) so existing error text is preserved; keep the duplicate rule as a batch-level check rewritten on `r.Key()` with the identical message `results[%d] (%s): duplicate (target, at) in the batch`; leave `Batch.Validate()`'s other rules (prober name, inventory revision, empty-results-without-inventory, MaxBatchResults, maintenance windows) untouched. `internal/httpapi/api.go` and `internal/store` keep calling `Batch.Validate()` and need no logic change.\n\n**Scope** — In: `internal/model/model.go` (`ResultKey`, `Result.Key`, `Result.Validate`, `Batch.Validate` refactor). Out: no change to `Batch` struct fields, wire tags, viewer ingest flow, store persistence, or duplicate handling policy beyond rendering it through `Key()`.\n\n**Interface**\n```go\n// ResultKey is the viewer's idempotency key: (target, at) in nanoseconds.\ntype ResultKey struct {\n    Target string\n    At     int64\n}\n\n// Key returns the identity the viewer deduplicates on and rejects intra-batch\n// duplicates on.\nfunc (r Result) Key() ResultKey\n\n// Validate reports the rules a single result must satisfy to be storable.\n// It is the single source of truth shared by Batch.Validate and the prober's\n// push client, which discards an individually invalid result instead of letting\n// it poison every batch it travels in.\nfunc (r Result) Validate() error\n\n// Validate rejects a batch the viewer must not store. Duplicate (target, at)\n// within one batch stays a batch-level rule, not a per-result fault.\nfunc (b Batch) Validate() error\n```",
+      "acceptanceCriteria": [
+        "When `model.Result{Target: \"\", At: now}.Validate()` is called, then it returns an error whose message contains `target is required`.",
+        "When `model.Result{Target: \"api\", At: time.Time{}}.Validate()` is called, then it returns an error whose message contains `at is required`.",
+        "When `model.Result{Target: \"api\", At: now}.Validate()` is called, then it returns nil.",
+        "When two results have equal `Target` and `At` instants expressed in different locations (e.g. UTC and a fixed offset), then `Key()` returns the same `ResultKey` for both.",
+        "When two results differ in `At` by one nanosecond or differ in `Target`, then `Key()` returns different `ResultKey` values.",
+        "When `Batch.Validate()` is called on a batch containing a result with an empty target, then the returned error contains `results[<index>]: target is required` for that index.",
+        "When `Batch.Validate()` is called on a batch containing a result with a zero `At` and a non-empty target, then the returned error contains `results[<index>] (<target>): at is required`.",
+        "When `Batch.Validate()` is called on a batch whose results are individually valid (`Result.Validate()` returns nil for each) but two share a `Key()`, then the returned error contains `duplicate (target, at) in the batch`.",
+        "When `Batch.Validate()` is called on a batch with `len(Results) == 0` and `InventoryRevision == 0`, then it still returns an error containing `empty results require a versioned inventory declaration`."
+      ],
+      "tags": [
+        "feature",
+        "model",
+        "validation"
+      ],
+      "dependencies": [],
+      "status": "passed",
+      "passes": true,
+      "attempts": 0,
+      "escalations": [],
+      "routing": {
+        "complexity": "medium",
+        "testStrategy": "tdd-simple",
+        "reasoning": "Single-file additive refactor of shared validation in internal/model with two call sites that already reject batches; no concurrency or new dependency.",
+        "initialComplexity": "medium",
+        "modelTier": "fast",
+        "initialModelTier": "fast"
+      },
+      "contextFiles": [
+        "internal/model/model.go",
+        "internal/httpapi/api.go",
+        "internal/store/store_test.go",
+        "internal/httpapi/api_test.go"
+      ],
+      "suggestedCriteria": [
+        "When `Result.Validate()` is called on a result with a whitespace-only target, then it returns an error containing `target is required`.",
+        "When `Batch.Validate()` is called on a batch where the same result index violates both per-result rules, then the returned error contains both `target is required` and `at is required`."
+      ],
+      "workdirSource": "defaulted",
+      "priorErrors": [],
+      "priorFailures": [],
+      "storyPoints": 1,
+      "storyGitRef": "b86f1dbcf5d5645ab2ce3f0e31f6ffcb4a5ef346",
+      "outOfScope": [
+        "No change to the wire format, `Batch` fields, viewer ingest flow, or store persistence."
+      ]
+    },
+    {
+      "id": "US-002",
+      "title": "Discard individually invalid results in push and expose pulse_push_invalid_total",
+      "description": "**Goal** — Classify and remove individually invalid results from the push queue exactly once, under one lock, and count them on a dedicated Prometheus counter separate from overflow drops.\n\n**Motivation** — A single unstorable result currently travels in every retried batch, so the viewer's 400 blocks all later valid results forever; and there is no metric that distinguishes a discarded bad sample from a queue overflow.\n\n**Approach** — Extend the push `Observer` interface with `PushInvalid()` and implement it in `internal/metrics/metrics.go` as a new counter `pulse_push_invalid_total` (help: \"Results discarded because they were individually invalid (never a duplicate, a 4xx or a transport error).\"), leaving `pulse_push_dropped_total` as the overflow-only counter with its existing help text. Add a logger to push via a new `Config.Logger *slog.Logger` field (default `slog.Default()`; keep `New(cfg Config, obs Observer)`'s two-argument signature) and log each discard at warn level with only the result's target truncated to 128 bytes and its `at` instant plus a fixed reason string from `Result.Validate()` — never the bearer token, the serialized payload, the queue contents or any response body. In `internal/push/push.go` add classification that runs on a flush snapshot: for each snapshotted entry whose `model.Result.Validate()` returns non-nil, remove that entry (matched by its `seq`, never by key) and count it. Removal and counting must happen in the SAME `c.mu` critical section that inspects membership, so that an entry already evicted by the overflow loop in `Enqueue` is absent and is NOT counted again — and symmetrically, overflow in `Enqueue` counts only entries it actually removes. Observer calls (`PushInvalid`, `PushDropped`, `PushQueued`) happen after the lock is released. A duplicate `(target, at)` inside one snapshot is never treated as invalid (that is a batch-level rule handled elsewhere); a 4xx, an untrusted error string or a batch-wide failure is never treated as invalid; and `PushInvalid` is never called for either. Keep `Dropped()` and `Queued()` accounting unchanged in meaning.\n\n**Scope** — In: `internal/push/push.go` (Observer interface, Config.Logger, invalid classification and single-count removal, diagnostics), `internal/metrics/metrics.go` (`pulse_push_invalid_total` + `PushInvalid()`). Out: no batch splitting or request grouping (separate story), no change to drain/retry timing, no change to viewer ingest or `model` rules beyond calling `Result.Validate()`.\n\n**Interface**\n```go\n// internal/push/push.go\ntype Observer interface {\n    PushQueued(n int)\n    PushDropped()\n    PushInvalid()      // one result discarded as individually invalid\n    PushSucceeded(t time.Time)\n    PushFailed()\n}\n\ntype Config struct {\n    // ... existing fields ...\n    // Logger receives bounded, redacted diagnostics. Defaults to slog.Default().\n    Logger *slog.Logger\n}\n\n// discardInvalid removes every snapshotted entry that fails\n// model.Result.Validate() and reports, per removal, whether the entry was still\n// queued when the lock was taken. It never counts an entry twice and never\n// counts a duplicate (target, at) or a delivery error.\n\n// internal/metrics/metrics.go\n// pulse_push_invalid_total: Results discarded because they were individually\n// invalid (never a duplicate, a 4xx or a transport error).\nfunc (m *Metrics) PushInvalid() { m.pushInvalid.Inc() }\n```",
+      "acceptanceCriteria": [
+        "When a queued result fails `model.Result.Validate()` between valid samples, the next flush discards only that invalid entry, calls `Observer.PushInvalid()` exactly once and delivers the valid samples in order; later valid traffic also reaches the viewer in order without restarting the prober.",
+        "When two queued results share a `(target, at)` key, then `Observer.PushInvalid()` is never called for either of them.",
+        "When the viewer answers 400 to a push, then `Observer.PushInvalid()` is not called and the entries stay queued.",
+        "When the viewer answers 401, 403, 500 or the transport fails, then `Observer.PushInvalid()` is not called and the entries stay queued.",
+        "When queue overflow in `Enqueue` evicts an entry that a previously taken snapshot would have classified as invalid, then `Observer.PushInvalid()` is not called for that entry and `Observer.PushDropped()` is called once for it.",
+        "When invalid removal removes an entry before the overflow loop runs, then `Observer.PushDropped()` is not called for that entry and `Observer.PushInvalid()` is called once for it.",
+        "When overflow and invalid classification target the same entry concurrently, then exactly one of `Observer.PushInvalid()` and `Observer.PushDropped()` is incremented for that entry.",
+        "When the observer calls for a removal happen, then they occur after `Client.mu` is released, so an observer implementation that re-enters the client cannot deadlock.",
+        "Scrape Prometheus before and after each controlled race: overflow evicting the snapshotted invalid entry first contributes exactly +1 dropped and +0 invalid for it; invalid removal winning first contributes +1 invalid and +0 dropped for it. Verify exact total deltas including other actual evictions, and totals of 2 invalid and 1 dropped for two invalid discards and one overflow eviction.",
+        "When a result is discarded as invalid, then the logged diagnostic contains the result's target (truncated to at most 128 bytes) and its `at` instant, and contains neither the bearer token, the serialized request payload, the queue contents, nor any response body."
+      ],
+      "tags": [
+        "feature",
+        "push",
+        "metrics",
+        "observability"
+      ],
+      "dependencies": [
+        "US-001"
+      ],
+      "status": "passed",
+      "passes": true,
+      "attempts": 0,
+      "escalations": [],
+      "routing": {
+        "complexity": "complex",
+        "testStrategy": "three-session-tdd-lite",
+        "reasoning": "Lock-ordering critical single-count removal across three removal paths plus a new Prometheus collector and observer contract; cross-package (push + metrics).",
+        "initialComplexity": "complex",
+        "modelTier": "balanced",
+        "initialModelTier": "balanced"
+      },
+      "contextFiles": [
+        "internal/push/push.go",
+        "internal/metrics/metrics.go",
+        "internal/push/push_test.go",
+        "internal/model/model.go"
+      ],
+      "suggestedCriteria": [
+        "When a result has a whitespace-only target, then it is discarded as invalid and `Observer.PushInvalid()` is called once.",
+        "When a result has a zero `At` timestamp, then it is discarded as invalid and later valid entries in the same snapshot are still delivered.",
+        "When `Config.Logger` is nil, then push diagnostics are emitted through `slog.Default()` without panicking."
+      ],
+      "workdirSource": "defaulted",
+      "priorErrors": [],
+      "priorFailures": [],
+      "storyPoints": 1,
+      "storyGitRef": "04d56dba4c4bb4a960c79c10a99a6b152bbb35cb",
+      "outOfScope": [
+        "No batch splitting, request grouping, or duplicate-key handling (covered by US-003).",
+        "No change to drain/retry timing or shutdown budget (covered by US-004)."
+      ]
+    },
+    {
+      "id": "US-003",
+      "title": "Split duplicate-key batches into ordered requests, acknowledge per request, keep diagnostics bounded",
+      "description": "**Goal** — Never let two results sharing a `(target, at)` key travel in one request, acknowledge only the entries a request actually carried, and keep every diagnostic bounded and redacted.\n\n**Motivation** — The viewer rejects any batch containing a repeated `(target, at)`, so an unchanged snapshot with two such observations is retried forever and head-of-line blocks every later result; today `flush` also acknowledges a whole snapshot at once, which cannot work once a snapshot becomes several requests.\n\n**Approach** — In `internal/push/push.go`, replace the single-request flush with ordered grouping: take the snapshot as today (`c.queue[:min(len, MaxBatch)]`, copied under `c.mu`), then cut it into consecutive groups — walking in queue order and starting a new group at the entry whose `r.Key()` already appears in the current group, so no group's request body can carry two results with the same `(target, at)` (`splitBatch(snapshot []entry) [][]entry`). Send the groups one after another, in order; after each successful request, acknowledge exactly the entries of THAT group by their `seq` set under `c.mu` (removing only entries still present in `c.queue`, keeping the rest in order) and return zero removals for any entry overflow already evicted. A failure on a later group leaves the earlier acknowledged groups removed and the remaining entries queued, returning the error so the caller's backoff applies. Preserve the existing window-feature fallback: a 400 sets `windowSupport = false` so the next attempt strips `MaintenanceWindows` from the inventory targets, within the same budget, retaining entries on failure. Never infer invalidity from a 400, an untrusted error string, or any batch-wide failure: entries stay queued, `Observer.PushFailed()` is called, `Observer.PushInvalid()` is not. Keep the zero-result inventory heartbeat working (`len(batch) == 0 && payload.Targets != nil` still posts). Diagnostics: extend `post`'s error text to a bounded class only — the HTTP status code (`push: viewer returned 500`) or a fixed transport class (`push: transport failure`, `push: request cancelled`) — and never include the response body (keep draining and discarding it), the request payload, the token or the URL; log the same bounded reason at warn level with the number of entries retained.\n\n**Scope** — In: `internal/push/push.go` (`splitBatch`, group-wise send + per-group `ack`, `post` error/diagnostic redaction). Out: no change to validation rules or the invalid counter (US-001/US-002), no change to retry/backoff durations or drain orchestration (US-004), no viewer changes.\n\n**Interface**\n```go\n// internal/push/push.go\n\n// splitBatch cuts the snapshot into consecutive request groups in queue order,\n// starting a new group at the entry whose model.Result.Key() already appears in\n// the current group. Entries are never dropped, coalesced or reordered.\nfunc splitBatch(snapshot []entry) [][]entry\n\n// ack removes exactly the given sequence numbers from the queue, preserving the\n// order of the remaining entries, and returns how many were still present.\n// Entries sharing a model key are independent identities.\nfunc (c *Client) ack(seqs []uint64) int\n\n// flush sends the snapshot one group per request and acknowledges each group\n// only after its own response. A failure leaves that group and the unsent tail\n// queued and returns an error carrying a bounded, redacted reason.\nfunc (c *Client) flush(ctx context.Context) error\n```",
+      "acceptanceCriteria": [
+        "When two independently valid queued entries share a `(target, at)` key and a third valid entry follows them, then `flush` sends the first entry in one request and the second and third entries in a second request.",
+        "When `flush` sends a snapshot containing a repeated `model.ResultKey`, then no request body it produces contains two results with the same `(target, at)` key.",
+        "When a split request succeeds, then only the entries carried by that request are removed from the queue and the remaining entries keep their queue order.",
+        "Queue two valid entries sharing `(target, at)` with distinct observations followed by a third valid result; fail the second split request transiently, then accept retries. Inspect request contents to verify the acknowledged prefix is never resent, both distinct observations and the tail reach the viewer in order, and neither drop counter increases.",
+        "When a snapshot entry was already evicted by overflow before its request is acknowledged, then `ack` removes no other entry on its behalf and reports zero removals for it.",
+        "At a controlled in-flight request barrier, append enough entries to force overflow. Verify oldest-first eviction and exact overflow counter deltas; after success, assert the exact ordered survivors are the queue minus only the evicted entries and still-present acknowledged request entries, including independent entries with equal model keys.",
+        "When a request carries entries whose `seq` numbers are non-contiguous in the queue at acknowledgement time, then `ack` removes exactly those `seq` numbers and no others.",
+        "When the viewer answers 400 and the window-feature fallback applies, then the next request for the same entries strips `MaintenanceWindows` from the inventory targets and the entries stay queued if that attempt also fails.",
+        "When the viewer answers 401, 403, 500, the transport fails, or the request times out, then the failed entries and the unsent tail stay queued, `Observer.PushFailed()` is called, and `Observer.PushInvalid()` is not called.",
+        "When a push request fails, then the returned error and the logged diagnostic contain only the HTTP status code or a fixed reason class, and never the bearer token, the request payload, the URL, or the response body.",
+        "When the viewer answers with a body containing a credential-shaped string or more than 4096 bytes, then the logged diagnostic and returned error contain neither the body content nor a truncated copy of it, and the push client still returns promptly.",
+        "Have the viewer reject a static client token with 401 or 403 and later accept that same token. Verify normal backoff retains the failed entries and unsent tail and delivers them in order on recovery without restarting the prober or adding token hot reload."
+      ],
+      "tags": [
+        "feature",
+        "push",
+        "reliability",
+        "security"
+      ],
+      "dependencies": [
+        "US-001",
+        "US-002"
+      ],
+      "status": "passed",
+      "passes": true,
+      "attempts": 0,
+      "escalations": [],
+      "routing": {
+        "complexity": "complex",
+        "testStrategy": "three-session-tdd",
+        "reasoning": "Request grouping plus exact per-request acknowledgement under concurrent enqueue/overflow, and diagnostics derived from responses that carry the bearer token; exposed credentials make this security-critical.",
+        "initialComplexity": "complex",
+        "modelTier": "balanced",
+        "initialModelTier": "balanced"
+      },
+      "contextFiles": [
+        "internal/push/push.go",
+        "internal/push/push_test.go",
+        "internal/push/windows_test.go",
+        "internal/model/model.go",
+        "internal/httpapi/api.go"
+      ],
+      "suggestedCriteria": [
+        "When a snapshot has three results all sharing one `(target, at)` key, then `splitBatch` returns three groups of one entry each, in queue order.",
+        "When a snapshot has no repeated keys, then `splitBatch` returns a single group containing every snapshot entry in queue order.",
+        "When the queue only needed a heartbeat (no queued results, inventory available), then `flush` still sends one request with `InventoryRevision > 0` and zero results.",
+        "When a 400 arrives for a group, then `windowSupport` stays false for all later groups and requests in the same client."
+      ],
+      "workdirSource": "defaulted",
+      "priorErrors": [],
+      "priorFailures": [],
+      "storyPoints": 1,
+      "storyGitRef": "41e2595da0c2218dac1f61079e7525751ea30e4d",
+      "outOfScope": [
+        "No change to the invalid-sample classification or `pulse_push_invalid_total` (US-002).",
+        "No change to retry delays, drain deadline, or shutdown ordering (US-004/US-006/US-007)."
+      ]
+    },
+    {
+      "id": "US-004",
+      "title": "push.Client Drain: retry with backoff inside one deadline, explicit shutdown report",
+      "description": "**Goal** — Give the push client an explicit shutdown drain that retries with backoff under one absolute deadline and reports exactly what remained.\n\n**Motivation** — `Run` currently performs its own final flush with a fresh `cfg.Timeout` and returns on the first error, so a transient failure discards the queue and the caller cannot order the drain after the producer join or bound it with the shutdown budget.\n\n**Approach** — Split delivery from draining in `internal/push/push.go`: `Run(ctx)` stops its timing loop when `ctx` is cancelled, lets any in-flight request finish or be cancelled by `ctx`, applies that outcome to the queue (acknowledged entries removed, unacknowledged retained) and returns WITHOUT draining. Add `Drain(ctx context.Context) Report`: it loops while `Queued() > 0`, sending one flush attempt per iteration, retrying on every delivery failure with the existing `nextBackoff` progression (min/max from `Config`) while time remains, and waiting for each backoff with a `select` on `ctx.Done()` so no sleep outlives the deadline. Every attempt, backoff wait and split group shares the caller's single `ctx` deadline: the deadline is never extended after a retry, request or batch, and no request is issued once the deadline has passed. Every existing rule applies unchanged inside the drain — duplicate-key splitting, invalid-sample discard, overflow accounting, and the window-feature fallback. `Drain` on an already-expired ctx issues no request and returns `Incomplete: true` with `Reason: \"deadline expired\"`. `Report.Reason` is always a bounded class from a fixed set (`\"queue empty\"`, `\"deadline expired\"`, `\"viewer returned 4xx\"`, `\"viewer returned 5xx\"`, `\"transport failure\"`, `\"request cancelled\"`) and is never a raw `err.Error()`, response body, URL or credential. `Report.Remaining` is `Client.Queued()` read at the instant the drain stops, and `Report.Delivered` counts only entries actually acknowledged by a 2xx response. Add `func (c *Client) Timeout() time.Duration` returning the effective per-request timeout (the defaulted `Config.Timeout`, 5s when unset) so the caller can derive the shutdown budget without duplicating defaults. Because `Run` no longer drains, replace `TestShutdownFlushesQueuedResults` with drain-based tests and add drain coverage.\n\n**Scope** — In: `internal/push/push.go` (`Run` stops without draining, `Drain`, `Report`, `Timeout`, bounded reason classification, ctx-aware backoff). Out: no change to request grouping, ack semantics or invalid counting (US-002/US-003), no change to `Enqueue`/`FlushNow` signatures, no reload or main-process orchestration (US-006/US-007).\n\n**Interface**\n```go\n// internal/push/push.go\n\n// Report is the outcome of a shutdown drain.\ntype Report struct {\n    Delivered  int    // entries acknowledged by a 2xx response during this drain\n    Remaining  int    // Client.Queued() at the instant the drain stopped\n    Incomplete bool   // true when the queue was not emptied\n    Reason     string // bounded class, never a raw error, body, URL or credential\n}\n\n// Run pushes on the configured cadence until ctx is cancelled, then stops the\n// loop and returns once any in-flight request has been acknowledged or\n// cancelled. It never drains: the caller owns the shutdown budget and calls\n// Drain.\nfunc (c *Client) Run(ctx context.Context)\n\n// Drain delivers queued results, retrying with the configured backoff until the\n// queue is empty or ctx expires. One deadline governs every attempt, wait and\n// request group; it is never extended after a request, retry or batch.\nfunc (c *Client) Drain(ctx context.Context) Report\n\n// Timeout reports the effective per-request timeout this client was built with.\nfunc (c *Client) Timeout() time.Duration\n\n// Bounded Report.Reason values:\n//   \"queue empty\" | \"deadline expired\" | \"viewer returned 4xx\" |\n//   \"viewer returned 5xx\" | \"transport failure\" | \"request cancelled\"\n```",
+      "acceptanceCriteria": [
+        "When `Drain(ctx)` is called with queued results and the viewer accepts them, then it returns `Report{Remaining: 0, Incomplete: false, Reason: \"queue empty\"}` with `Delivered` equal to the number of entries acknowledged.",
+        "When a transient failure is followed by success before the deadline, then `Drain` retries with backoff, keeps going, and returns `Incomplete: false` with `Remaining: 0`.",
+        "When every attempt keeps failing, then `Drain` returns early only when `ctx` expires, with `Incomplete: true`, `Reason: \"deadline expired\"` and `Remaining` equal to `Client.Queued()` at that instant.",
+        "When `ctx` expires while `Drain` is waiting for a backoff, then `Drain` returns promptly at the deadline without sleeping past it, and issues no further request.",
+        "When `ctx` is already expired at the call, then `Drain` issues zero HTTP requests and returns `Incomplete: true` with `Remaining` equal to the queue depth.",
+        "When `Drain` retries, then the deadline of its request context is the caller's original deadline and is never extended by a retry, a request, or a batch.",
+        "When `Run(ctx)` is cancelled while a request is in flight, then the request's context is cancelled, its unacknowledged entries stay queued, and `Run` returns without performing any delivery of its own.",
+        "After the normal push is quiescent, block a request issued by `Drain` before its response and expire the deadline. The unacknowledged entry remains queued and is excluded from `Report.Delivered`; a successful 2xx response before expiry counts it exactly once.",
+        "When `Drain` encounters an invalid entry and a duplicate-key pair, then the invalid entry is discarded once and the duplicate-key entries are sent in separate requests.",
+        "When `Drain` returns, then `Report.Reason` is one of the bounded classes (`queue empty`, `deadline expired`, `viewer returned 4xx`, `viewer returned 5xx`, `transport failure`, `request cancelled`) and never contains a raw error string, response body, URL or credential.",
+        "When `Timeout()` is called on a client built from a config with a zero timeout, then it returns 5 seconds; when built with an explicit timeout, then it returns that value."
+      ],
+      "tags": [
+        "feature",
+        "push",
+        "reliability"
+      ],
+      "dependencies": [
+        "US-002",
+        "US-003"
+      ],
+      "status": "passed",
+      "passes": true,
+      "attempts": 0,
+      "escalations": [],
+      "routing": {
+        "complexity": "complex",
+        "testStrategy": "three-session-tdd-lite",
+        "reasoning": "Concurrency-sensitive delivery loop with deadline semantics and retry/backoff; replaces an existing public-behaviour expectation (Run draining) and is exercised by cross-cutting tests in main.",
+        "initialComplexity": "complex",
+        "modelTier": "balanced",
+        "initialModelTier": "balanced"
+      },
+      "contextFiles": [
+        "internal/push/push.go",
+        "internal/push/push_test.go",
+        "internal/model/model.go"
+      ],
+      "suggestedCriteria": [
+        "When a failure is observed mid-drain and the queue is non-empty, then `Observer.PushFailed()` is called once per failed request and `Observer.PushQueued` reports the current depth after each acknowledgement.",
+        "When `Drain` empties the queue on the first attempt, then no backoff wait elapses before returning.",
+        "When `Drain` is called twice in sequence, then the second call issues no request when the queue is already empty."
+      ],
+      "workdirSource": "defaulted",
+      "priorErrors": [],
+      "priorFailures": [],
+      "storyPoints": 1,
+      "storyGitRef": "080b05c35f0c17988a72cae13783495cc7a5d6cd",
+      "outOfScope": [
+        "No change to request grouping, acknowledgment or invalid-sample counting (US-002/US-003).",
+        "No reload blocking, producer join, or process-level phase reporting (US-006/US-007)."
+      ]
+    },
+    {
+      "id": "US-005",
+      "title": "schedule.Runner seal and bounded join for shutdown",
+      "description": "**Goal** — Let shutdown seal the scheduler so no reload can start workers afterwards, and let the caller bound the worker join with its own deadline.\n\n**Motivation** — `Stop()` cancels and then waits unboundedly, and `Start()` remains legal after it, so a SIGHUP reload arriving during shutdown can resurrect workers and a stuck probe can hang exit forever.\n\n**Approach** — In `internal/schedule/runner.go` replace the single runner-wide `sync.WaitGroup` usage with generation-scoped bookkeeping so `Add` can never race with `Wait`: hold a wait group for the current worker set, publish it under `r.mu`, and take it under the same mutex in `Wait`/`Stop`. Add `ErrSealed`, a `sealed` flag set by `Seal()` (which also cancels the current worker set without waiting), and make `Start` return an error — `ErrSealed` once `Seal()` has been called, `nil` otherwise, with the sealed check and the `wg.Add` performed under one mutex acquisition so no worker can be added after a `Wait` has started. `Start` keeps creating a child context from `parent` and keeps the existing per-target worker, semaphore and stagger behaviour, including discarding a result whose context was cancelled. `Stop()` keeps its existing cancel-then-wait behaviour for reload use. `Wait(ctx context.Context) bool` waits for the current worker set and returns true when every worker has returned, or false when `ctx` ends first (leaving the workers running for the caller to report as a blocked join). Callers in `cmd/prober` are updated by a later story; keep `Stop`'s signature unchanged.\n\n**Scope** — In: `internal/schedule/runner.go` (`ErrSealed`, sealing, generation-scoped wait group, `Start` returning `error`, `Seal()`, `Wait(ctx) bool`) plus a new `internal/schedule/runner_test.go`. Out: no change to probe scheduling cadence, jitter, semaphore limits or `Target`/`Handler` types; no main-process orchestration (US-006/US-007).\n\n**Interface**\n```go\n// internal/schedule/runner.go\n\n// ErrSealed is returned by Start after Seal has been called.\nvar ErrSealed = errors.New(\"schedule: runner sealed for shutdown\")\n\n// Start launches one worker per target. It returns ErrSealed once Seal has been\n// called, so a reload can never start workers during or after shutdown.\nfunc (r *Runner) Start(parent context.Context, targets []Target, handle Handler) error\n\n// Stop cancels every worker and waits for them to return.\nfunc (r *Runner) Stop()\n\n// Seal blocks future Start calls and cancels the current worker set without\n// waiting, so the caller can bound the join with its own deadline.\nfunc (r *Runner) Seal()\n\n// Wait blocks until every worker has returned, or until ctx ends. It reports\n// whether the join completed.\nfunc (r *Runner) Wait(ctx context.Context) bool\n```",
+      "acceptanceCriteria": [
+        "When `Start` is called on an unsealed runner with N targets, then it returns nil and launches one worker per target that hands results to the handler.",
+        "When `Seal()` has been called, then `Start(ctx, targets, handle)` returns `ErrSealed` and starts no worker.",
+        "When `Seal()` is called, then the current worker set's context is cancelled without `Seal()` waiting for the workers to return.",
+        "When every worker has returned before `ctx` ends, then `Wait(ctx)` returns true.",
+        "When a worker is blocked in `Target.Prober.Probe` and `ctx` ends first, then `Wait(ctx)` returns false without waiting for that worker.",
+        "When a probe returns after its worker's context was cancelled, then its result is not passed to the handler.",
+        "When `Start` is called concurrently with `Wait` on a sealed runner, then `Start` returns `ErrSealed` and the run completes without a `sync.WaitGroup` race under `-race`.",
+        "When `Stop()` is called on a runner with running workers, then it cancels them and returns only after every worker has returned."
+      ],
+      "tags": [
+        "feature",
+        "schedule",
+        "concurrency"
+      ],
+      "dependencies": [],
+      "status": "passed",
+      "passes": true,
+      "attempts": 0,
+      "escalations": [],
+      "routing": {
+        "complexity": "complex",
+        "testStrategy": "three-session-tdd-lite",
+        "reasoning": "Concurrency correctness on WaitGroup generation scoping and sealing; small file but race-sensitive and consumed by the shutdown orchestration stories.",
+        "initialComplexity": "complex",
+        "modelTier": "balanced",
+        "initialModelTier": "balanced"
+      },
+      "contextFiles": [
+        "internal/schedule/runner.go",
+        "cmd/prober/main.go"
+      ],
+      "suggestedCriteria": [
+        "When `Seal()` is called twice, then both calls return without panicking and further `Start` calls still return `ErrSealed`.",
+        "When `Start` is called after a completed `Stop()` and before `Seal()`, then it returns nil and starts the new worker set."
+      ],
+      "workdirSource": "defaulted",
+      "priorErrors": [],
+      "priorFailures": [],
+      "storyPoints": 1,
+      "storyGitRef": "0d3017ee6c681f3168bc02e0bcf2f6814a6fdea7",
+      "outOfScope": [
+        "No change to probe scheduling cadence, jitter, or the concurrency semaphore.",
+        "No main-process shutdown orchestration (US-006, US-007)."
+      ]
+    },
+    {
+      "id": "US-006",
+      "title": "Prober shutdown: one deadline, reload gate, bounded producer join, bounded metrics-server stop",
+      "description": "**Goal** — Cancel the runtime under a single deadline computed at shutdown request, serialize that shutdown with in-flight reloads, join producers with a bound, and report which phase was blocked.\n\n**Motivation** — Today `main` performs three independent unbounded waits with three separate timeouts, a SIGHUP reload can start workers after shutdown began, and a stuck probe or reload hangs exit with no explanation of what was stuck.\n\n**Approach** — Move the ordered shutdown out of `main()` into a new `cmd/prober/shutdown.go` in package `main`, leaving `main()` to compute the deadline and call it. `shutdownBudget(pusher)` returns `pusher.Timeout()` when a push client exists and `5 * time.Second` when `viewer.url` is unset, and the deadline is computed ONCE at the moment shutdown is requested — before waiting on any reload or producer join — and then only ever used as-is (`deadline.Sub(time.Now())` for each later wait); no phase is ever handed a fresh full budget. Add `reloadGate` (mutex + closed flag) used by `reloadOnHUP` and by shutdown: the reload path calls `begin()` before touching the runner and `end()` after it finishes, and returns immediately without reloading when `begin()` reports false; shutdown calls `close()` first so no new reload can start, then waits for the in-flight reload to finish bounded by the same deadline. After the gate is quiet, seal the runner (`runner.Seal()`) and join producers with `runner.Wait(ctx)` bounded by the remaining deadline; on expiry, skip the remaining phases, log and return a report naming the blocked phase (`\"reload\"` or `\"producers\"`), a bounded safe reason, the exact queue count at that instant (`pusher.Queued()` when a pusher exists, 0 otherwise, including 0 when the stuck phase is a join), and `Complete: false`. When the budget survives, stop the metrics server with `server.Shutdown` on a context carrying the SAME deadline (never a fresh 5s) and report phase `\"metrics-server\"` if it does not finish. Non-push operation is preserved: with no viewer configured there is no push client, the 5s budget applies, and shutdown still reports accurately. The blocking of normal flushes and the final drain belong to the next story; leave a clearly marked step in `shutdown` for them.\n\n**Scope** — In: new `cmd/prober/shutdown.go` (`shutdownBudget`, `reloadGate`, `shutdownReport`, `shutdown` with gate + producer join + metrics-server stop), `cmd/prober/main.go` (wire shutdown through the new function, pass the gate through `reloadOnHUP`, drop the old sequential waits). Out: the final drain step and normal-push quiescence (US-007), no change to config reload validation or target building, no metrics/report schema beyond the fields declared here.\n\n**Interface**\n```go\n// cmd/prober/shutdown.go (package main)\n\n// shutdownBudget returns the single budget every shutdown phase shares: the\n// effective push request timeout in push mode, otherwise the five-second server\n// shutdown budget.\nfunc shutdownBudget(pusher *push.Client) time.Duration\n\n// reloadGate serializes config reloads with shutdown. A reload that already\n// holds the gate finishes before shutdown proceeds; no reload starts once the\n// gate is closed.\ntype reloadGate struct { /* mu sync.Mutex; closed bool */ }\nfunc (g *reloadGate) begin() bool // false once closed\nfunc (g *reloadGate) end()\nfunc (g *reloadGate) close()\n\n// shutdownReport describes the outcome of one ordered shutdown.\ntype shutdownReport struct {\n    Phase    string // \"reload\" | \"producers\" | \"normal-push\" | \"drain\" | \"metrics-server\" | \"\"\n    Reason   string // bounded, safe reason; never a raw error, body, URL or credential\n    Queued   int    // exact queue count at the reporting instant (0 without a push client)\n    Complete bool\n}\n\n// shutdownDeps is everything the ordered shutdown needs. Every wait inside uses\n// the one absolute deadline in Deadline and nothing else.\ntype shutdownDeps struct {\n    deadline  time.Time\n    pusher    *push.Client         // nil when viewer.url is unset\n    pushDone  <-chan struct{}      // closes when Client.Run returns\n    cancelRun context.CancelFunc   // cancels the run loop and any in-flight normal push\n    runner    *schedule.Runner\n    server    *http.Server\n    gate      *reloadGate\n    logger    *slog.Logger\n}\n\n// shutdown runs the ordered shutdown inside one absolute deadline and never\n// blocks past it. It logs the report at warn level when shutdown is incomplete.\nfunc shutdown(d shutdownDeps) shutdownReport\n```",
+      "acceptanceCriteria": [
+        "When `shutdownBudget(pusher)` is called with a non-nil `pusher` built from a timeout config, then it returns `pusher.Timeout()`; when called with nil, then it returns 5 seconds.",
+        "When shutdown is requested in `main`, then exactly one absolute deadline is computed before any reload wait or producer join, as `time.Now().Add(shutdownBudget(pusher))`.",
+        "When a SIGHUP reload is in flight as shutdown begins, then shutdown waits for that reload to finish (bounded by the same deadline) before sealing the runner, and `reloadGate.begin()` returns false for every reload that arrives afterwards.",
+        "When a SIGHUP arrives after shutdown has closed the gate, then `reloadOnHUP` returns without calling `runner.Start`, so no worker is started.",
+        "When the deadline expires while the gate is still held by an in-flight reload, then `shutdown` returns `shutdownReport{Phase: \"reload\", Complete: false}` with a bounded safe `Reason` and `Queued` equal to `pusher.Queued()` at that instant, and never calls `server.Shutdown` or drains.",
+        "When `runner.Wait`'s context ends before the join completes, then `shutdown` returns `shutdownReport{Phase: \"producers\", Complete: false}` with the exact `Queued` count at that instant (0 when no pusher is configured).",
+        "When the metrics server has not finished shutting down when the deadline passes, then `shutdown` returns `shutdownReport{Phase: \"metrics-server\", Complete: false}` without granting a second full timeout.",
+        "When the metrics server stops, then `server.Shutdown` is called with a context whose deadline is the one absolute shutdown deadline and not a fresh 5s timeout.",
+        "When `viewer.url` is unset, then `shutdown` still runs under the single 5-second budget, performs no push work, and returns `Complete: true` with `Queued: 0` when every phase finishes.",
+        "When any phase blocks past the deadline, then `shutdown` logs one record containing the phase name, the bounded reason and the exact queue count, and returns without further waiting.",
+        "Pause an in-progress SIGHUP reload at deterministic barriers, request shutdown and release it. Verify the definitive producer stop and join follow reload completion and no worker starts after final drain is authorized. In stuck reload and producer cases release barriers during test cleanup, and verify bounded exit with accurate phase and count even when the queue is empty."
+      ],
+      "tags": [
+        "feature",
+        "shutdown",
+        "reliability"
+      ],
+      "dependencies": [
+        "US-004",
+        "US-005"
+      ],
+      "status": "passed",
+      "passes": true,
+      "attempts": 0,
+      "escalations": [],
+      "routing": {
+        "complexity": "complex",
+        "testStrategy": "three-session-tdd-lite",
+        "reasoning": "Cross-package orchestration of a single absolute deadline across reload gate, runner join and HTTP server stop, with a new report type and deterministic barriers.",
+        "initialComplexity": "complex",
+        "modelTier": "balanced",
+        "initialModelTier": "balanced"
+      },
+      "contextFiles": [
+        "cmd/prober/main.go",
+        "internal/schedule/runner.go",
+        "internal/push/push.go",
+        "cmd/prober/main_test.go"
+      ],
+      "expectedFiles": [
+        "cmd/prober/shutdown.go"
+      ],
+      "suggestedCriteria": [
+        "When `shutdown` is called with a deadline already in the past, then it returns immediately with `Complete: false` and the queued count taken before any wait.",
+        "When a reload calls `gate.end()` before shutdown's gate wait begins, then shutdown proceeds immediately to sealing the runner.",
+        "When `reloadGate.begin()` is called after `close()`, then the caller's reload is abandoned and no runner mutation occurs."
+      ],
+      "workdirSource": "defaulted",
+      "priorErrors": [],
+      "priorFailures": [],
+      "storyPoints": 1,
+      "storyGitRef": "e0aae98546a5c07ecc7145d68de70f7bbdefaaca",
+      "outOfScope": [
+        "The final drain step and normal-push quiescence (US-007).",
+        "No change to config reload validation, target building, or probe scheduling."
+      ]
+    },
+    {
+      "id": "US-007",
+      "title": "Order normal-push quiescence before the final drain and report incomplete shutdown",
+      "description": "**Goal** — Make the final drain start only after producers AND the normal push are quiescent, inside the same deadline, and report exactly what remained when time ran out.\n\n**Motivation** — Waiting on `pushDone` alone proves nothing about ordering: today the drain runs inside `Run` concurrently with a possibly restarting reload, and an expired budget silently drops results or hangs.\n\n**Approach** — Extend `shutdown` in `cmd/prober/shutdown.go`: at shutdown request close the reload gate and immediately call `cancelRun()` in push mode to block new normal flushes before any reload or producer wait; once the reload is quiescent and producers are joined (US-006), wait for `pushDone` bounded by the SAME deadline; if a push client exists, that wait establishes that any active normal push has either completed or been cancelled and its outcome (acknowledged entries removed, unacknowledged retained) is already applied to the queue. If the wait expires, return `shutdownReport{Phase: \"normal-push\", Complete: false}` with the exact queued count and skip the drain — never race unfinished work with another flush. Only when both producers and the normal push are quiescent and time remains does the drain start: build `drainCtx, cancel := context.WithDeadline(context.Background(), deadline)` and call `pusher.Drain(drainCtx)`; if `time.Now()` is already past the deadline, or `pusher.Queued() == 0`, skip the drain entirely (report `Complete: true, Queued: 0` when the queue is empty). When `Drain` returns an incomplete report, map it to `shutdownReport{Phase: \"drain\", Complete: false, Reason: <bounded reason from push.Report>, Queued: <push.Report.Remaining>}` and exit; no further attempts, no second drain, no additional waits. Late producer callbacks that enqueue after shutdown began are accepted into the queue and delivered by this drain, and an unfinished callback is never counted as queued because the count is read from the client at the reporting instant. Update `cmd/prober/main.go` so shutdown always follows this order and the process exits right after logging the report.\n\n**Scope** — In: `cmd/prober/shutdown.go` (normal-push wait + drain step + reporting), `cmd/prober/main.go` (invoke the ordered shutdown and exit without additional unbounded waits). Out: no change to the reload gate, budget computation, producer join or metrics-server stop (US-006), no change to `push.Client` internals (US-002/US-003/US-004), no viewer changes.\n\n**Interface**\n```go\n// cmd/prober/shutdown.go — the drain step added to shutdown(d shutdownDeps):\n//\n//   // 1. At shutdown request close the reload gate and stop new normal flushes.\n//   if d.pusher != nil { d.cancelRun() }\n//   // 2. Finish reload and producer joins (US-006), then await the normal push outcome.\n//   if d.pusher != nil {\n//       if !waitFor(d.pushDone, d.deadline) {\n//           return shutdownReport{Phase: \"normal-push\", Queued: d.pusher.Queued(), Reason: \"deadline expired\"}\n//       }\n//   }\n//   // 3. drain only when quiescent and time remains\n//   if d.pusher == nil || !time.Now().Before(d.deadline) { ... }\n//   drainCtx, cancel := context.WithDeadline(context.Background(), d.deadline)\n//   defer cancel()\n//   rep := d.pusher.Drain(drainCtx)\n//   // rep.Remaining is reported as Queued; rep.Reason is reported verbatim as\n//   // the bounded safe reason; Complete is rep.Remaining == 0 && !rep.Incomplete.\n```",
+      "acceptanceCriteria": [
+        "When shutdown begins, then the push client's normal flushes are blocked: `cancelRun()` is called and no interval or `FlushNow` flush is issued after it.",
+        "When shutdown waits for the normal push, then it blocks on `pushDone` only after the reload gate is closed and the producers are joined, and only then starts the drain.",
+        "When a normal push is blocked in the viewer at shutdown, then its request is cancelled, its unacknowledged entries stay queued, and the following drain delivers them.",
+        "When a probe callback is released after shutdown began, then the result it enqueues is delivered to the viewer by the drain before the process exits.",
+        "When the wait for `pushDone` expires at the deadline, then `shutdown` returns `shutdownReport{Phase: \"normal-push\", Complete: false}` with the exact queued count and starts no drain request.",
+        "When no time remains at the deadline when the drain would start, then the drain is skipped and the report is incomplete with the exact queued count.",
+        "When the drain returns an incomplete `push.Report`, then the shutdown report has `Phase: \"drain\"`, `Complete: false`, `Reason` equal to that bounded reason, and `Queued` equal to `Report.Remaining`.",
+        "When the drain empties the queue, then the shutdown report has `Complete: true`, `Queued: 0` and an empty-blocked `Phase`.",
+        "When a drain returns, then the shutdown report's `Queued` value is the queue depth at the reporting instant and never includes results still being produced by unfinished callbacks.",
+        "When the deadline expires during the drain, then `shutdown` cancels the outstanding work, logs the blocked phase, safe reason and exact queue count, and returns without any further wait or attempt.",
+        "Block a normal push at a controlled transport barrier, enqueue another result and request shutdown. Exercise both success and cancellation of that active request. Across normal push and drain, peak active viewer requests is one, acknowledged entries are never resent and all surviving unacknowledged entries drain in queue order."
+      ],
+      "tags": [
+        "feature",
+        "shutdown",
+        "push",
+        "reliability"
+      ],
+      "dependencies": [
+        "US-006"
+      ],
+      "status": "passed",
+      "passes": true,
+      "attempts": 0,
+      "escalations": [],
+      "routing": {
+        "complexity": "expert",
+        "testStrategy": "three-session-tdd",
+        "reasoning": "High-risk shutdown ordering across goroutines (reload, producers, push run loop, drain) where a missed barrier races or drops results; needs deterministic barrier tests and strict isolation.",
+        "initialComplexity": "expert",
+        "modelTier": "powerful",
+        "initialModelTier": "powerful"
+      },
+      "contextFiles": [
+        "cmd/prober/shutdown.go",
+        "cmd/prober/main.go",
+        "internal/push/push.go",
+        "internal/schedule/runner.go"
+      ],
+      "suggestedCriteria": [
+        "When the queue is empty at the moment the drain would start, then `Drain` is not called and the report is `Complete: true` with `Queued: 0`.",
+        "When `shutdown` is called twice with the same deadline, then the second call performs no drain request and returns immediately with the queued count at that instant.",
+        "When the viewer stalls during the drain, then the process exits at the deadline with `Phase: \"drain\"` and `Reason` equal to `deadline expired`."
+      ],
+      "workdirSource": "defaulted",
+      "priorErrors": [],
+      "priorFailures": [],
+      "storyPoints": 1,
+      "storyGitRef": "3475051666a9cdc78a50907ba74f3a78bfedc0dd",
+      "outOfScope": [
+        "No change to the reload gate, budget computation, producer join or metrics-server stop (US-006).",
+        "No change to the push client's delivery, splitting or retry internals (US-002 to US-004).",
+        "No persistence or viewer changes."
+      ]
+    }
+  ],
+  "analysis": "Scope: deliver PULSE-1 (/pulse/tickets/PULSE-1) and PULSE-7 (/pulse/tickets/PULSE-7) in one PR; both act on the prober's single in-memory push queue and must hold during normal pushes and the final drain.\n\nRepo shape (Go module `pulse`): prober binary at `cmd/prober/main.go`, prober-only packages `internal/push`, `internal/schedule`, `internal/metrics`, `internal/probe`, `internal/state`, `internal/uptime`, shared wire contract `internal/model`, viewer packages `internal/httpapi`, `internal/viewer`, `internal/store`.\n\nKey files and current defects:\n- `internal/push/push.go`: `Client` keeps `mu`-guarded `queue []entry{seq uint64; r model.Result}`, `nextSeq`, `dropped` (L58-80). `Enqueue` (L139-158) appends one entry and evicts the oldest while `len(queue) > QueueSize`, incrementing `c.dropped` once per eviction and notifying `obs.PushDropped()` outside the lock. `flush` (L238-323) snapshots the prefix `c.queue[:MaxBatch]` in ONE request and, on success, removes everything with `e.seq > lastSent` — so all entries of the snapshot are acknowledged together. `Run` (L173-208) on `ctx.Done()` calls `finalFlush` (L214-229) which builds its own `context.WithTimeout(context.Background(), cfg.Timeout)` and `return`s on the first error: one deadline for the whole drain, no retry/backoff, and the drain runs inside `Run`, so the process cannot order drain after the producer join; worse, each later phase in main gets its own fresh timeout. `post` (L325-360) sets `c.windowSupport = false` on ANY 400 (the window-feature fallback), discards up to 4096 bytes of the response body (never logged — keep it that way), returns `fmt.Errorf(\"push: viewer returned %s\", resp.Status)` (status only, safe) and holds the bearer token in a header. There is no logger, no invalid-result path, and nothing splits a batch.\n- `internal/model/model.go`: `Batch.Validate()` (L93-131) is the only place per-result rules live: `results[i]: target is required`, `results[i] (target): at is required`, plus the intra-batch duplicate key `r.Target + \"\\x00\" + fmt.Sprint(r.At.UnixNano())` (L112-115) → `results[i] (target): duplicate (target, at) in the batch`. `Result` has no exported validator and no key accessor, so the push client cannot classify a single result with the same rules. Consequence today: one bad sample or two samples sharing `(target, at)` make the whole batch permanently 400 and the prober retries the unchanged batch forever, also blocking every later valid result behind it (head-of-line). NOTE `Batch.Validate()` also requires `InventoryRevision > 0` when `len(Results) == 0`, which is how the idle heartbeat in `TestIdlePushSendsHeartbeat` works — that behavior must survive.\n- `internal/httpapi/api.go` `ingest` (L185-232): `MaxBytesReader(4MB)`, `DisallowUnknownFields()`, token check, `Ingest.Authorize(batch.Prober.Name, token)` → 401, `batch.Validate()` → 400 `invalid batch: <err>`, `viewer.Ingest` → 204 + header `Pulse-Inventory-Features: maintenance-windows`. Any 4xx (auth, malformed, generic) is indistinguishable from a bad sample at the client; the client must therefore NOT infer invalidity from a response — only from the shared per-result rule.\n- `internal/metrics/metrics.go`: push collectors are `pulse_push_queued`, `pulse_push_dropped_total`, `pulse_push_failures_total`, `pulse_push_last_success_timestamp_seconds` (L39-57), consumed through `Observer`-shaped methods `PushQueued/PushDropped/PushFailed/PushSucceeded` (L155-165). No invalid counter exists; `pulse_push_dropped_total` help text is \"Results dropped because the push queue was full.\" — must stay overflow-only.\n- `cmd/prober/main.go`: `pushDone` channel with `go pusher.Run(ctx)` (L124-135); `handle` callback (L141-176) enqueues `toModelResult(...)` and calls `pusher.FlushNow()` on a state change; `runner := schedule.New(...)`, `runner.Start(ctx, toSchedule(targets), handle)` (L182-183); `reloadOnHUP` goroutine (L228-269) does `runner.Stop()` then `mu.Lock(); *current = newTargets; ...; runner.Start(ctx, toSchedule(newTargets), handle)`; shutdown tail (L205-216) is `<-ctx.Done()` → `runner.Stop()` (unbounded `wg.Wait()`) → `<-pushDone` → `server.Shutdown(context.WithTimeout(..., 5s))`. Three independent waits with three separate budgets, no reload blocking (a SIGHUP arriving during shutdown can restart workers AFTER `runner.Stop()` returned, resurrecting probes during exit), and the final drain already happened inside `Run` while the reload goroutine was still live.\n- `internal/schedule/runner.go`: `Start` (L44-58) unconditionally adds workers and stores `cancel`; `Stop` (L60-71) cancels then `wg.Wait()` with no bound and no sealing, so `Start` after `Stop` is legal (used by reload) and concurrent `Start`/`Stop` can `wg.Add` while `Stop` waits (WaitGroup misuse + resurrected workers). `worker` (L73-108) discards a probe result when the context is cancelled — keep that. There are currently NO tests for `internal/schedule`; the spec requires `go test -race ./internal/schedule`, so a runner test file is expected.\n\nImpacted files: `internal/model/model.go`, `internal/push/push.go`, `internal/metrics/metrics.go`, `internal/schedule/runner.go`, `cmd/prober/main.go` (+ new `cmd/prober/shutdown.go`). Consumers to check: `internal/httpapi` and `internal/store` keep calling `Batch.Validate()` (their tests only assert rejection, not exact message text, so shared-rule refactor is safe if index prefixes are preserved); `cmd/prober/main.go` is the only caller of `schedule.Runner` and `push.New`.\n\nRisks / compatibility:\n- `push.New(cfg Config, obs Observer)` must keep its 2-arg signature (push_test.go helper `newClient` relies on it): add `Logger *slog.Logger` to `Config` with a `slog.Default()` fallback instead of a new parameter.\n- Existing `internal/push/push_test.go` tests to keep green or deliberately evolve: `TestShutdownFlushesQueuedResults` (currently asserts `Run` drains on cancel — the new design moves draining to an explicit `Drain(ctx)` driven by the shutdown budget, so this test is rewritten against `Drain`), `TestIdlePushSendsHeartbeat` (zero-result inventory heartbeat with `InventoryRevision > 0`), `TestQueueIsBoundedAndDropsOldest` (overflow eviction + single drop count), `TestInventoryRevisionFollowsSnapshotNotMeasurementTime`, `TestFlushNowBeatsTheInterval`, `TestRetriesUntilAccepted`.\n- `schedule.Runner.Start` gaining an error return touches both call sites in main.go; sealing must also cover the reload path.\n- Concurrency: every removal path (overflow in `Enqueue`, invalid discard, ack of a request) must classify an entry at most once under one lock acquisition, keyed by the entry's `seq` (entries with identical `(target, at)` keys are independent identities).\n- Metrics additive only: new `pulse_push_invalid_total`; `pulse_push_dropped_total` must never count invalid discards.\n- Diagnostics: transport error text and response bodies are untrusted; logs and reports carry only bounded classes/status codes, never the bearer token, request payload, response body or URL userinfo.\n\nMigration/architecture decisions: one ordered shutdown path owned by main, driven by a single absolute deadline computed at shutdown request (`push.Client.Timeout()` in push mode, 5s otherwise); push client gains an explicit `Drain(ctx) Report`; runner gains `Seal()` + bounded `Wait(ctx)`; reloads and shutdown serialize through a gate; no persistence or viewer changes.",
+  "outOfScope": [
+    "No persistence redesign or unrelated viewer changes."
+  ],
+  "routingProfile": "koda-job-cmxvod6xq00s008mtlypzsqyn"
+}
